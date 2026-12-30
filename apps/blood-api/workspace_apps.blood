@@ -1,0 +1,791 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct CollectionRow {
+    pub id: str,
+    pub space_id: str,
+    pub name: str,
+    pub description: str,
+    pub schema_json: str,
+    pub view_json: str,
+    pub archived: i64,
+    pub version: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct CollectionRecordRow {
+    pub id: str,
+    pub collection_id: str,
+    pub space_id: str,
+    pub values_json: str,
+    pub archived: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct RecordActivityRow {
+    pub id: str,
+    pub record_id: str,
+    pub collection_id: str,
+    pub actor_name: str,
+    pub summary: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct CalendarEntryRow {
+    pub id: str,
+    pub space_id: str,
+    pub title: str,
+    pub description: str,
+    pub start_at: str,
+    pub end_at: str,
+    pub all_day: i64,
+    pub location: str,
+    pub color: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct MailLabelRow {
+    pub id: str,
+    pub space_id: str,
+    pub name: str,
+    pub color: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct MailThreadRow {
+    pub id: str,
+    pub space_id: str,
+    pub mailbox: str,
+    pub subject: str,
+    pub from_addr: str,
+    pub to_addr: str,
+    pub snippet: str,
+    pub unread: i64,
+    pub starred: i64,
+    pub archived: i64,
+    pub labels_json: str,
+    pub messages_json: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct ArtifactRow {
+    pub id: str,
+    pub space_id: str,
+    pub bot_id: str,
+    pub thread_id: str,
+    pub name: str,
+    pub mime_type: str,
+    pub size_bytes: i64,
+    pub content_b64: str,
+    pub version: i64,
+    pub created_at: str,
+}
+
+priv fn ws_bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn collection_to_json(c: CollectionRow) -> str {
+    let schema = std.json.Value.parse(c.schema_json) ?? .Null
+    let fields_v = j_get(schema, "fields")
+    let fields_json = if fields_v.is_array() { fields_v.encode() } else { "[]" }
+
+    let view_v = std.json.Value.parse(c.view_json) ?? .Null
+    let views_json = if view_v.is_array() {
+        view_v.encode()
+    } else if j_get(view_v, "views").is_array() {
+        j_get(view_v, "views").encode()
+    } else {
+        "[]"
+    }
+
+    let archived_at = if c.archived != 0 { j_quote(c.updated_at) } else { "null" }
+    "{\"id\":${j_quote(c.id)},\"kind\":\"list\",\"name\":${j_quote(c.name)},\"description\":${j_quote(c.description)},\"spaceId\":${j_quote(c.space_id)},\"archivedAt\":$archived_at,\"updatedAt\":${j_quote(c.updated_at)},\"views\":$views_json,\"fields\":$fields_json}"
+}
+
+priv fn record_to_json(r: CollectionRecordRow) -> str {
+    let archived_at = if r.archived != 0 { j_quote(r.updated_at) } else { "null" }
+    let vals = if r.values_json.is_empty() { "{}" } else { r.values_json }
+    "{\"id\":${j_quote(r.id)},\"collectionId\":${j_quote(r.collection_id)},\"spaceId\":${j_quote(r.space_id)},\"archivedAt\":$archived_at,\"values\":$vals}"
+}
+
+priv fn calendar_entry_to_json(e: CalendarEntryRow) -> str {
+    "{\"id\":${j_quote(e.id)},\"title\":${j_quote(e.title)},\"notes\":${j_quote(e.description)},\"status\":\"planned\",\"editable\":true,\"recordId\":${j_quote(e.id)},\"startsAt\":${j_quote(e.start_at)},\"endsAt\":${j_quote(e.end_at)},\"allDay\":${ws_bool_json(i2b(e.all_day))}}"
+}
+
+priv fn parse_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(raw) ?? .Null
+    if v.is_array() {
+        for i in 0..v.len() {
+            if (v.at(i) ?? .Null).as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_str_array(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for s in items {
+        quoted.push(j_quote(s))
+    }
+    join_json_array(quoted)
+}
+
+priv fn resolve_mail_labels_json(label_ids: Vec<str>, all_labels: Vec<MailLabelRow>) -> str {
+    let items: Vec<str> = []
+    for lid in label_ids {
+        for lbl in all_labels {
+            if lbl.id == lid {
+                items.push("{\"id\":${j_quote(lbl.id)},\"name\":${j_quote(lbl.name)},\"color\":${j_quote(lbl.color)}}")
+                break
+            }
+        }
+    }
+    join_json_array(items)
+}
+
+priv fn mail_last_message_id(messages_json: str) -> str {
+    let arr = std.json.Value.parse(messages_json) ?? .Null
+    if arr.is_array() && arr.len() > 0 {
+        let last = arr.at(arr.len() - 1) ?? .Null
+        return j_str(last, "id")
+    }
+    ""
+}
+
+pub fn handle_artifact_upload(req: http.Request, ctx: AuthCtx) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let bytes = req.body_bytes()
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    let size = bytes.len().to_i64()
+
+    let name = query_param(req.query(), "name")
+    if name.is_empty() {
+        name = query_param(req.query(), "filename")
+    }
+    if name.is_empty() {
+        name = "artifact.bin"
+    }
+
+    let mime = query_param(req.query(), "mimeType")
+    if mime.is_empty() {
+        mime = req.header("content-type") ?? ""
+    }
+    if mime.is_empty() {
+        mime = "application/octet-stream"
+    }
+
+    let bot_id = query_param(req.query(), "botId")
+    let thread_id = query_param(req.query(), "threadId")
+    let id = new_id("art")
+    let now = now_iso()
+
+    let _ = try sql"INSERT INTO artifacts(id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at) VALUES($id, ${ctx.space_id}, $bot_id, $thread_id, $name, $mime, $size, $b64, 1, $now)".exec()
+    let body = "{\"id\":${j_quote(id)},\"name\":${j_quote(name)},\"mimeType\":${j_quote(mime)},\"size\":$size}"
+    json_response(200u16, body)
+}
+
+pub fn handle_workspace_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    // --- Collections (Lists) ---
+    if path == "collections/list" {
+        let include_archived = j_bool(input, "includeArchived", false)
+        let rows = if include_archived {
+            sql"SELECT id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at FROM collections WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<CollectionRow>() ?? []
+        } else {
+            sql"SELECT id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at FROM collections WHERE space_id = ${ctx.space_id} AND archived = 0 ORDER BY updated_at DESC".query_as<CollectionRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(collection_to_json(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "collections/get" {
+        let cid = j_str(input, "collectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at FROM collections WHERE id = $cid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<CollectionRow>() ?? .None
+        let .Some(c) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Collection not found"))
+        }
+        return .Some(rpc_ok(collection_to_json(c)))
+    }
+
+    if path == "collections/create" {
+        let id = new_id("col")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "Untitled list" }
+        let description = j_str(input, "description")
+        let fields_v = j_get(input, "fields")
+        let fields_json = if fields_v.is_array() { fields_v.encode() } else { "[]" }
+        let schema_json = "{\"fields\":$fields_json}"
+        let views_v = j_get(input, "views")
+        let view_json = if views_v.is_array() { views_v.encode() } else { "[]" }
+
+        let _ = try sql"INSERT INTO collections(id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at) VALUES($id, ${ctx.space_id}, $name, $description, $schema_json, $view_json, 0, 1, $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "collections")
+
+        let created = CollectionRow {
+            id,
+            space_id: ctx.space_id.clone(),
+            name,
+            description,
+            schema_json,
+            view_json,
+            archived: 0,
+            version: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+        return .Some(rpc_ok(collection_to_json(created)))
+    }
+
+    if path == "collections/update" {
+        let cid = j_str(input, "collectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at FROM collections WHERE id = $cid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<CollectionRow>() ?? .None
+        let .Some(existing) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Collection not found"))
+        }
+        if j_opt_str(input, "expectedUpdatedAt") is .Some(exp) {
+            if !exp.is_empty() && exp != existing.updated_at {
+                return .Some(rpc_err(409u16, "CONFLICT", "Collection was modified"))
+            }
+        }
+        let name = existing.name
+        if j_opt_str(input, "name") is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() { name = trimmed }
+        }
+        let description = existing.description
+        if j_opt_str(input, "description") is .Some(d) {
+            description = d
+        }
+        let schema_json = existing.schema_json
+        let fields_v = j_get(input, "fields")
+        if fields_v.is_array() {
+            schema_json = "{\"fields\":${fields_v.encode()}}"
+        }
+        let view_json = existing.view_json
+        let views_v = j_get(input, "views")
+        if views_v.is_array() {
+            view_json = views_v.encode()
+        }
+        let next_ver = existing.version + 1
+        let _ = try sql"UPDATE collections SET name = $name, description = $description, schema_json = $schema_json, view_json = $view_json, version = $next_ver, updated_at = $now WHERE id = $cid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "collections")
+
+        let updated = CollectionRow {
+            id: existing.id,
+            space_id: existing.space_id,
+            name,
+            description,
+            schema_json,
+            view_json,
+            archived: existing.archived,
+            version: next_ver,
+            created_at: existing.created_at,
+            updated_at: now,
+        }
+        return .Some(rpc_ok(collection_to_json(updated)))
+    }
+
+    if path == "collections/archive" {
+        let cid = j_str(input, "collectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        let archived = j_bool(input, "archived", true)
+        let arch_i = b2i(archived)
+        let _ = try sql"UPDATE collections SET archived = $arch_i, updated_at = $now WHERE id = $cid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "collections")
+        let archived_at = if archived { j_quote(now) } else { "null" }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(cid)},\"archivedAt\":$archived_at}"))
+    }
+
+    if path == "collections/records/list" {
+        let cid = j_str(input, "collectionId")
+        let record_id = j_str(input, "recordId")
+        let query = j_str(input, "query").trim().lower()
+        let include_archived = j_bool(input, "includeArchived", false)
+
+        let rows = if cid.is_empty() {
+            sql"SELECT id, collection_id, space_id, values_json, archived, created_at, updated_at FROM collection_records WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<CollectionRecordRow>() ?? []
+        } else {
+            sql"SELECT id, collection_id, space_id, values_json, archived, created_at, updated_at FROM collection_records WHERE collection_id = $cid AND space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<CollectionRecordRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            if !include_archived && r.archived != 0 { continue }
+            if !record_id.is_empty() && r.id != record_id { continue }
+            if !query.is_empty() && !r.values_json.lower().contains(query) { continue }
+            items.push(record_to_json(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "collections/records/save" {
+        let cid = j_str(input, "collectionId")
+        let rid = j_str(input, "recordId")
+        if rid.is_empty() { rid = j_str(input, "id") }
+        let values_v = j_get(input, "values")
+        let values_json = if values_v.is_object() { values_v.encode() } else { "{}" }
+
+        let existing: Option<CollectionRecordRow> = if !rid.is_empty() {
+            sql"SELECT id, collection_id, space_id, values_json, archived, created_at, updated_at FROM collection_records WHERE id = $rid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<CollectionRecordRow>() ?? .None
+        } else {
+            .None
+        }
+
+        let activity_kind = "created"
+        if existing is .Some(prev) {
+            if cid.is_empty() { cid = prev.collection_id }
+            let _ = try sql"UPDATE collection_records SET values_json = $values_json, updated_at = $now WHERE id = $rid AND space_id = ${ctx.space_id}".exec()
+            activity_kind = "updated"
+        } else {
+            if rid.is_empty() { rid = new_id("rec") }
+            let _ = try sql"INSERT INTO collection_records(id, collection_id, space_id, values_json, archived, created_at, updated_at) VALUES($rid, $cid, ${ctx.space_id}, $values_json, 0, $now, $now)".exec()
+        }
+
+        let act_id = new_id("ract")
+        let _ = try sql"INSERT INTO record_activities(id, record_id, collection_id, actor_name, summary, created_at) VALUES($act_id, $rid, $cid, ${ctx.name}, $activity_kind, $now)".exec()
+        publish_user_notice(ctx.user_id, "collections")
+
+        return .Some(rpc_ok("{\"id\":${j_quote(rid)},\"collectionId\":${j_quote(cid)},\"spaceId\":${j_quote(ctx.space_id)},\"archivedAt\":null,\"values\":$values_json}"))
+    }
+
+    if path == "collections/records/archive" {
+        let rid = j_str(input, "recordId")
+        if rid.is_empty() { rid = j_str(input, "id") }
+        let cid = j_str(input, "collectionId")
+        let archived = j_bool(input, "archived", true)
+        let arch_i = b2i(archived)
+
+        if cid.is_empty() {
+            let found_cid = sql"SELECT collection_id FROM collection_records WHERE id = $rid AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+            if found_cid is .Some(c) { cid = c }
+        }
+
+        let _ = try sql"UPDATE collection_records SET archived = $arch_i, updated_at = $now WHERE id = $rid AND space_id = ${ctx.space_id}".exec()
+        let act_id = new_id("ract")
+        let kind = if archived { "archived" } else { "restored" }
+        let _ = try sql"INSERT INTO record_activities(id, record_id, collection_id, actor_name, summary, created_at) VALUES($act_id, $rid, $cid, ${ctx.name}, $kind, $now)".exec()
+        publish_user_notice(ctx.user_id, "collections")
+
+        let archived_at = if archived { j_quote(now) } else { "null" }
+        return .Some(rpc_ok("{\"id\":${j_quote(rid)},\"collectionId\":${j_quote(cid)},\"spaceId\":${j_quote(ctx.space_id)},\"archivedAt\":$archived_at}"))
+    }
+
+    if path == "collections/records/activities" {
+        let rid = j_str(input, "recordId")
+        let rows = sql"SELECT id, record_id, collection_id, actor_name, summary, created_at FROM record_activities WHERE record_id = $rid ORDER BY created_at DESC".query_as<RecordActivityRow>() ?? []
+        let items: Vec<str> = []
+        for a in rows {
+            items.push("{\"id\":${j_quote(a.id)},\"recordId\":${j_quote(a.record_id)},\"kind\":${j_quote(a.summary)},\"occurredAt\":${j_quote(a.created_at)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "collections/records/relations" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    // --- Calendar ---
+    if path == "calendar/range" {
+        let range_start = j_str(input, "startsAt")
+        if range_start.is_empty() { range_start = j_str(input, "start") }
+        if range_start.is_empty() { range_start = j_str(input, "from") }
+
+        let range_end = j_str(input, "endsAt")
+        if range_end.is_empty() { range_end = j_str(input, "end") }
+        if range_end.is_empty() { range_end = j_str(input, "to") }
+
+        let rows = sql"SELECT id, space_id, title, description, start_at, end_at, all_day, location, color, created_at, updated_at FROM calendar_entries WHERE space_id = ${ctx.space_id} ORDER BY start_at ASC".query_as<CalendarEntryRow>() ?? []
+        let items: Vec<str> = []
+        for e in rows {
+            if !range_end.is_empty() && e.start_at > range_end { continue }
+            if !range_start.is_empty() && !e.end_at.is_empty() && e.end_at < range_start { continue }
+            items.push(calendar_entry_to_json(e))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "calendar/createEntry" {
+        let id = new_id("cal")
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = "Untitled event" }
+        let notes = j_str(input, "notes")
+        if notes.is_empty() { notes = j_str(input, "description") }
+        let starts_at = j_str(input, "startsAt")
+        if starts_at.is_empty() { starts_at = j_str(input, "startAt") }
+        if starts_at.is_empty() { starts_at = now.clone() }
+        let ends_at = j_str(input, "endsAt")
+        if ends_at.is_empty() { ends_at = j_str(input, "endAt") }
+        if ends_at.is_empty() { ends_at = starts_at.clone() }
+        let all_day = b2i(j_bool(input, "allDay", false))
+        let location = j_str(input, "location")
+        let color = j_str(input, "color")
+        if color.is_empty() { color = "#3B82F6" }
+
+        let _ = try sql"INSERT INTO calendar_entries(id, space_id, title, description, start_at, end_at, all_day, location, color, created_at, updated_at) VALUES($id, ${ctx.space_id}, $title, $notes, $starts_at, $ends_at, $all_day, $location, $color, $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "calendar")
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"recordId\":${j_quote(id)},\"startsAt\":${j_quote(starts_at)}}"))
+    }
+
+    if path == "calendar/updateEntry" {
+        let id = j_str(input, "recordId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, title, description, start_at, end_at, all_day, location, color, created_at, updated_at FROM calendar_entries WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<CalendarEntryRow>() ?? .None
+        let .Some(existing) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Calendar entry not found"))
+        }
+        let title = existing.title
+        if j_opt_str(input, "title") is .Some(t) { title = t }
+        let notes = existing.description
+        if j_opt_str(input, "notes") is .Some(n) {
+            notes = n
+        } else if j_opt_str(input, "description") is .Some(d) {
+            notes = d
+        }
+        let starts_at = existing.start_at
+        if j_opt_str(input, "startsAt") is .Some(s) {
+            starts_at = s
+        } else if j_opt_str(input, "startAt") is .Some(s) {
+            starts_at = s
+        }
+        let ends_at = existing.end_at
+        if j_opt_str(input, "endsAt") is .Some(e) {
+            ends_at = e
+        } else if j_opt_str(input, "endAt") is .Some(e) {
+            ends_at = e
+        }
+        let all_day = existing.all_day
+        if !j_get(input, "allDay").is_null() {
+            all_day = b2i(j_bool(input, "allDay", i2b(existing.all_day)))
+        }
+        let location = existing.location
+        if j_opt_str(input, "location") is .Some(l) { location = l }
+        let color = existing.color
+        if j_opt_str(input, "color") is .Some(c) { color = c }
+
+        let _ = try sql"UPDATE calendar_entries SET title = $title, description = $notes, start_at = $starts_at, end_at = $ends_at, all_day = $all_day, location = $location, color = $color, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "calendar")
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"recordId\":${j_quote(id)},\"startsAt\":${j_quote(starts_at)}}"))
+    }
+
+    if path == "calendar/deleteEntry" {
+        let id = j_str(input, "recordId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let _ = try sql"DELETE FROM calendar_entries WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "calendar")
+        return .Some(rpc_ok("{\"ok\":true,\"recordId\":${j_quote(id)}}"))
+    }
+
+    // --- Mail ---
+    if path == "mail/mailboxes" {
+        return .Some(rpc_ok("[{\"id\":\"mb_primary\",\"address\":${j_quote(ctx.email)}}]"))
+    }
+
+    if path == "mail/threads" {
+        let folder = j_str(input, "folder").trim().lower()
+        let label_id = j_str(input, "labelId")
+
+        let all_labels = sql"SELECT id, space_id, name, color, created_at FROM mail_labels WHERE space_id = ${ctx.space_id} ORDER BY name ASC".query_as<MailLabelRow>() ?? []
+        let rows = sql"SELECT id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at FROM mail_threads WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<MailThreadRow>() ?? []
+
+        let items: Vec<str> = []
+        for t in rows {
+            if folder == "archive" || folder == "archived" {
+                if t.archived == 0 { continue }
+            } else if folder == "sent" {
+                if t.mailbox != "sent" || t.archived != 0 { continue }
+            } else if folder == "unread" {
+                if t.unread == 0 || t.archived != 0 { continue }
+            } else if folder == "inbox" {
+                if t.mailbox != "inbox" || t.archived != 0 { continue }
+            } else if !folder.is_empty() && folder != "all" {
+                if t.mailbox != folder || t.archived != 0 { continue }
+            }
+
+            let label_ids = parse_str_array(t.labels_json)
+            if !label_id.is_empty() {
+                let has_label = false
+                for lid in label_ids {
+                    if lid == label_id {
+                        has_label = true
+                        break
+                    }
+                }
+                if !has_label { continue }
+            }
+
+            let last_msg_id = mail_last_message_id(t.messages_json)
+            let labels_arr = resolve_mail_labels_json(label_ids, all_labels)
+            let label_ids_json = encode_str_array(label_ids)
+
+            items.push("{\"id\":${j_quote(t.id)},\"mailboxId\":\"mb_primary\",\"subject\":${j_quote(t.subject)},\"fromName\":${j_quote(t.from_addr)},\"fromAddress\":${j_quote(t.from_addr)},\"lastMessageId\":${j_quote(last_msg_id)},\"unread\":${ws_bool_json(i2b(t.unread))},\"archived\":${ws_bool_json(i2b(t.archived))},\"labelIds\":$label_ids_json,\"labels\":$labels_arr}")
+        }
+        return .Some(rpc_ok("{\"threads\":${join_json_array(items)}}"))
+    }
+
+    if path == "mail/thread" {
+        let tid = j_str(input, "threadId")
+        if tid.is_empty() { tid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at FROM mail_threads WHERE id = $tid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<MailThreadRow>() ?? .None
+        let .Some(t) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Mail thread not found"))
+        }
+        let all_labels = sql"SELECT id, space_id, name, color, created_at FROM mail_labels WHERE space_id = ${ctx.space_id} ORDER BY name ASC".query_as<MailLabelRow>() ?? []
+        let label_ids = parse_str_array(t.labels_json)
+        let labels_arr = resolve_mail_labels_json(label_ids, all_labels)
+        let msgs = if t.messages_json.is_empty() { "[]" } else { t.messages_json }
+        return .Some(rpc_ok("{\"id\":${j_quote(t.id)},\"subject\":${j_quote(t.subject)},\"messages\":$msgs,\"labels\":$labels_arr}"))
+    }
+
+    if path == "mail/send" {
+        let tid = j_str(input, "threadId")
+        let to_addr = j_str(input, "to")
+        if to_addr.is_empty() {
+            let to_v = j_get(input, "to")
+            if to_v.is_array() && to_v.len() > 0 {
+                to_addr = (to_v.at(0) ?? .Null).as_str() ?? ""
+            }
+        }
+        let subject = j_str(input, "subject")
+        let body_text = j_str(input, "body")
+        if body_text.is_empty() { body_text = j_str(input, "text") }
+
+        let mid = new_id("mmsg")
+        let msg_json = "{\"id\":${j_quote(mid)},\"fromName\":${j_quote(ctx.name)},\"fromAddress\":${j_quote(ctx.email)},\"to\":${j_quote(to_addr)},\"subject\":${j_quote(subject)},\"body\":${j_quote(body_text)},\"sentAt\":${j_quote(now)}}"
+
+        let existing: Option<MailThreadRow> = if !tid.is_empty() {
+            sql"SELECT id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at FROM mail_threads WHERE id = $tid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<MailThreadRow>() ?? .None
+        } else {
+            .None
+        }
+
+        if existing is .Some(prev) {
+            let arr = std.json.Value.parse(prev.messages_json) ?? .Null
+            let msgs: Vec<str> = []
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    let elem = arr.at(i) ?? .Null
+                    msgs.push(elem.encode())
+                }
+            }
+            msgs.push(msg_json)
+            let new_msgs_json = join_json_array(msgs)
+            let _ = try sql"UPDATE mail_threads SET snippet = $body_text, messages_json = $new_msgs_json, updated_at = $now WHERE id = $tid AND space_id = ${ctx.space_id}".exec()
+        } else {
+            if tid.is_empty() { tid = new_id("mthr") }
+            let new_msgs_json = "[$msg_json]"
+            let _ = try sql"INSERT INTO mail_threads(id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at) VALUES($tid, ${ctx.space_id}, 'sent', $subject, ${ctx.email}, $to_addr, $body_text, 0, 0, 0, '[]', $new_msgs_json, $now)".exec()
+        }
+        publish_user_notice(ctx.user_id, "mail")
+        return .Some(rpc_ok("{\"id\":${j_quote(tid)}}"))
+    }
+
+    if path == "mail/setThreadState" {
+        let tid = j_str(input, "threadId")
+        if tid.is_empty() { tid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at FROM mail_threads WHERE id = $tid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<MailThreadRow>() ?? .None
+        let .Some(t) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Mail thread not found"))
+        }
+        let unread = t.unread
+        if !j_get(input, "unread").is_null() {
+            unread = b2i(j_bool(input, "unread", i2b(t.unread)))
+        }
+        let archived = t.archived
+        if !j_get(input, "archived").is_null() {
+            archived = b2i(j_bool(input, "archived", i2b(t.archived)))
+        }
+        let starred = t.starred
+        if !j_get(input, "starred").is_null() {
+            starred = b2i(j_bool(input, "starred", i2b(t.starred)))
+        }
+        let _ = try sql"UPDATE mail_threads SET unread = $unread, archived = $archived, starred = $starred, updated_at = $now WHERE id = $tid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "mail")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(tid)}}"))
+    }
+
+    if path == "mail/labels/list" {
+        let rows = sql"SELECT id, space_id, name, color, created_at FROM mail_labels WHERE space_id = ${ctx.space_id} ORDER BY name ASC".query_as<MailLabelRow>() ?? []
+        let items: Vec<str> = []
+        for l in rows {
+            items.push("{\"id\":${j_quote(l.id)},\"name\":${j_quote(l.name)},\"color\":${j_quote(l.color)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mail/labels/create" {
+        let id = new_id("mlbl")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "Label" }
+        let color = j_str(input, "color")
+        if color.is_empty() { color = "#6B7280" }
+        let _ = try sql"INSERT INTO mail_labels(id, space_id, name, color, created_at) VALUES($id, ${ctx.space_id}, $name, $color, $now)".exec()
+        publish_user_notice(ctx.user_id, "mail")
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"name\":${j_quote(name)},\"color\":${j_quote(color)}}"))
+    }
+
+    if path == "mail/labels/delete" {
+        let id = j_str(input, "labelId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let _ = try sql"DELETE FROM mail_labels WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "mail")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mail/labels/setOnThread" {
+        let tid = j_str(input, "threadId")
+        let found = sql"SELECT id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at FROM mail_threads WHERE id = $tid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<MailThreadRow>() ?? .None
+        let .Some(t) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Mail thread not found"))
+        }
+
+        let next_ids: Vec<str> = []
+        let lids_v = j_get(input, "labelIds")
+        if lids_v.is_array() {
+            for i in 0..lids_v.len() {
+                if (lids_v.at(i) ?? .Null).as_str() is .Some(s) {
+                    next_ids.push(s)
+                }
+            }
+        } else {
+            next_ids = parse_str_array(t.labels_json)
+            if j_opt_str(input, "labelId") is .Some(lid) {
+                let enabled = j_bool(input, "attached", j_bool(input, "enabled", true))
+                next_ids.retain { x => x != lid }
+                if enabled && !lid.is_empty() {
+                    next_ids.push(lid)
+                }
+            }
+        }
+        let labels_json = encode_str_array(next_ids)
+        let _ = try sql"UPDATE mail_threads SET labels_json = $labels_json, updated_at = $now WHERE id = $tid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "mail")
+        return .Some(rpc_ok("{\"ok\":true,\"threadId\":${j_quote(tid)},\"labelIds\":$labels_json}"))
+    }
+
+    // --- Artifacts ---
+    if path == "artifacts/create" {
+        let id = new_id("art")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "artifact.txt" }
+        let mime = j_str(input, "mimeType")
+        if mime.is_empty() { mime = "text/plain" }
+        let bot_id = j_str(input, "botId")
+        let thread_id = j_str(input, "threadId")
+
+        let content_b64 = j_str(input, "contentBase64")
+        let size = j_i64(input, "size", 0)
+        if content_b64.is_empty() {
+            let content = j_str(input, "content")
+            if !content.is_empty() {
+                let raw = std.bytes.of_str(content)
+                let view = raw.view_of()
+                content_b64 = std.enc.base64_str(view, .Standard)
+                if size == 0 { size = view.len().to_i64() }
+            }
+        }
+
+        let _ = try sql"INSERT INTO artifacts(id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at) VALUES($id, ${ctx.space_id}, $bot_id, $thread_id, $name, $mime, $size, $content_b64, 1, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"name\":${j_quote(name)}}"))
+    }
+
+    if path == "artifacts/get" || path == "artifacts/getById" {
+        let id = j_str(input, "artifactId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at FROM artifacts WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<ArtifactRow>() ?? .None
+        let .Some(a) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Artifact not found"))
+        }
+        return .Some(rpc_ok("{\"id\":${j_quote(a.id)},\"name\":${j_quote(a.name)},\"mimeType\":${j_quote(a.mime_type)},\"size\":${a.size_bytes},\"version\":${a.version},\"contentBase64\":${j_quote(a.content_b64)}}"))
+    }
+
+    if path == "artifacts/list" {
+        let bot_id = j_str(input, "botId")
+        let thread_id = j_str(input, "threadId")
+        let rows = sql"SELECT id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at FROM artifacts WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<ArtifactRow>() ?? []
+        let items: Vec<str> = []
+        for a in rows {
+            if !bot_id.is_empty() && a.bot_id != bot_id { continue }
+            if !thread_id.is_empty() && a.thread_id != thread_id { continue }
+            items.push("{\"id\":${j_quote(a.id)},\"name\":${j_quote(a.name)},\"mimeType\":${j_quote(a.mime_type)},\"size\":${a.size_bytes},\"version\":${a.version},\"createdAt\":${j_quote(a.created_at)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "artifacts/listSpace" {
+        let rows = sql"SELECT id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at FROM artifacts WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<ArtifactRow>() ?? []
+        let items: Vec<str> = []
+        for a in rows {
+            items.push("{\"id\":${j_quote(a.id)},\"name\":${j_quote(a.name)},\"description\":\"\"}")
+        }
+        return .Some(rpc_ok("{\"items\":${join_json_array(items)},\"nextCursor\":null}"))
+    }
+
+    if path == "artifacts/listVersions" {
+        let id = j_str(input, "artifactId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at FROM artifacts WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<ArtifactRow>() ?? .None
+        let .Some(a) = found else {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("[{\"id\":${j_quote(a.id)},\"version\":${a.version},\"name\":${j_quote(a.name)}}]"))
+    }
+
+    if path == "artifacts/remove" {
+        let id = j_str(input, "artifactId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let _ = try sql"DELETE FROM artifacts WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "artifacts/removeMany" {
+        let ids_v = j_get(input, "artifactIds")
+        if !ids_v.is_array() { ids_v = j_get(input, "ids") }
+        if ids_v.is_array() {
+            for i in 0..ids_v.len() {
+                if (ids_v.at(i) ?? .Null).as_str() is .Some(aid) {
+                    let _ = try sql"DELETE FROM artifacts WHERE id = $aid AND space_id = ${ctx.space_id}".exec()
+                }
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "artifacts/markUp" {
+        let id = j_str(input, "artifactId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, name, mime_type, size_bytes, content_b64, version, created_at FROM artifacts WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<ArtifactRow>() ?? .None
+        if found is .Some(a) {
+            let content_b64 = j_str(input, "contentBase64")
+            if content_b64.is_empty() {
+                let content = j_str(input, "content")
+                if !content.is_empty() {
+                    content_b64 = std.enc.base64_str(std.bytes.of_str(content).view_of(), .Standard)
+                }
+            }
+            if !content_b64.is_empty() {
+                let next_ver = a.version + 1
+                let _ = try sql"UPDATE artifacts SET content_b64 = $content_b64, version = $next_ver WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(id)}}"))
+    }
+
+    .None
+}

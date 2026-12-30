@@ -1,0 +1,775 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct ModelCredRow {
+    pub id: str,
+    pub provider: str,
+    pub label: str,
+    pub model_id: str,
+    pub base_url: str,
+    pub is_default: i64,
+    pub settings_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ConnectionRow {
+    pub id: str,
+    pub provider: str,
+    pub name: str,
+    pub status: str,
+    pub meta_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct McpServerRow {
+    pub id: str,
+    pub name: str,
+    pub slug: str,
+    pub endpoint: str,
+    pub transport: str,
+    pub tools_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct McpAssignmentRow {
+    pub id: str,
+    pub bot_id: str,
+    pub server_id: str,
+    pub status: str,
+}
+
+@derive(sql.Row)
+priv struct McpClientRow {
+    pub id: str,
+    pub name: str,
+    pub client_id: str,
+}
+
+priv fn int_kv_get(key: str) -> Option<str> needs { sql.Db } {
+    sql"SELECT v FROM kv_state WHERE k = $key LIMIT 1".scalar_opt<str>() ?? .None
+}
+
+priv fn int_kv_set(key: str, val: str) needs { sql.Db, std.sys.Clock } {
+    let now = now_iso()
+    let _ = try sql"DELETE FROM kv_state WHERE k = $key".exec()
+    let _ = try sql"INSERT INTO kv_state(k, v, updated_at) VALUES($key, $val, $now)".exec()
+}
+
+priv fn int_kv_del(key: str) needs { sql.Db } {
+    let _ = try sql"DELETE FROM kv_state WHERE k = $key".exec()
+}
+
+priv fn format_model_cred(r: ModelCredRow) -> str {
+    let label = if r.label.is_empty() { r.provider.clone() } else { r.label.clone() }
+    let model_id_json = if r.model_id.is_empty() { "null" } else { j_quote(r.model_id) }
+    let is_def = if i2b(r.is_default) { "true" } else { "false" }
+    "{\"id\":${j_quote(r.id)},\"label\":${j_quote(label)},\"provider\":${j_quote(r.provider)},\"authKind\":\"api_key\",\"reconnectRequired\":false,\"isDefault\":$is_def,\"supportsImages\":true,\"modelId\":$model_id_json,\"displayOnlyModelId\":null,\"enabledModelIds\":null,\"visionModelIds\":[],\"modelLabels\":{}}"
+}
+
+priv fn format_mcp_server(r: McpServerRow) -> str {
+    let slug = if r.slug.is_empty() { r.id.clone() } else { r.slug.clone() }
+    "{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)},\"description\":\"\",\"enabled\":true,\"allBots\":false,\"slug\":${j_quote(slug)},\"organization\":false,\"organizationTools\":[],\"manageable\":true}"
+}
+
+priv fn slugify_simple(s: str) -> str {
+    let lower = s.trim().lower()
+    if lower.is_empty() { return "server" }
+    let out = ""
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if is_alnum {
+            out.push(lower[i..i + 1])
+        } else if c == 32u8 || c == 45u8 || c == 95u8 {
+            out.push("-")
+        }
+    }
+    if out.is_empty() { "server" } else { out }
+}
+
+priv fn has_connected_provider(connected: Vec<str>, slug: str) -> bool {
+    for p in connected {
+        if p == slug { return true }
+    }
+    false
+}
+
+priv fn catalog_entry_json(name: str, desc: str, slug: str, connected: bool) -> str {
+    let conn_str = if connected { "true" } else { "false" }
+    "{\"name\":${j_quote(name)},\"description\":${j_quote(desc)},\"noAuth\":false,\"connected\":$conn_str,\"connectorId\":${j_quote(slug)},\"slug\":${j_quote(slug)}}"
+}
+
+pub fn handle_voice_speak(req: http.Request, ctx: AuthCtx) -> http.Response {
+    let _ = req.body_bytes()
+    let _ = ctx.user_id
+    // Minimal valid 16-bit mono 8kHz PCM WAV containing 1 silent sample (46 bytes)
+    let wav: Vec<u8> = [
+        82u8, 73u8, 70u8, 70u8,   // "RIFF"
+        38u8, 0u8, 0u8, 0u8,      // ChunkSize = 36 + 2
+        87u8, 65u8, 86u8, 69u8,   // "WAVE"
+        102u8, 109u8, 116u8, 32u8,// "fmt "
+        16u8, 0u8, 0u8, 0u8,      // Subchunk1Size = 16 (PCM)
+        1u8, 0u8,                 // AudioFormat = 1
+        1u8, 0u8,                 // NumChannels = 1
+        64u8, 31u8, 0u8, 0u8,     // SampleRate = 8000
+        128u8, 62u8, 0u8, 0u8,    // ByteRate = 16000
+        2u8, 0u8,                 // BlockAlign = 2
+        16u8, 0u8,                // BitsPerSample = 16
+        100u8, 97u8, 116u8, 97u8, // "data"
+        2u8, 0u8, 0u8, 0u8,       // Subchunk2Size = 2
+        0u8, 0u8,                 // 1 silent 16-bit sample
+    ]
+    http.Response.bytes(200u16, move wav).with_content_type("audio/wav")
+}
+
+pub fn handle_integrations_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    // -------------------------------------------------------------------------
+    // Models
+    // -------------------------------------------------------------------------
+    if path == "models/credentials" {
+        let rows = sql"SELECT id, provider, label, model_id, base_url, is_default, settings_json, created_at FROM model_credentials WHERE user_id = ${ctx.user_id} ORDER BY is_default DESC, created_at ASC".query_as<ModelCredRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(format_model_cred(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "models/list" {
+        let rows = sql"SELECT id, provider, label, model_id, base_url, is_default, settings_json, created_at FROM model_credentials WHERE user_id = ${ctx.user_id} ORDER BY is_default DESC, created_at ASC".query_as<ModelCredRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let mid = if r.model_id.is_empty() { r.provider.clone() } else { r.model_id.clone() }
+            let lbl = if r.label.is_empty() { mid.clone() } else { r.label.clone() }
+            let is_def = if i2b(r.is_default) { "true" } else { "false" }
+            items.push("{\"id\":${j_quote(mid)},\"credentialId\":${j_quote(r.id)},\"provider\":${j_quote(r.provider)},\"label\":${j_quote(lbl)},\"isDefault\":$is_def,\"supportsImages\":true}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "models/connect" {
+        let provider = j_str(input, "provider").trim()
+        if provider.is_empty() { provider = "openai" }
+        let label = j_str(input, "label").trim()
+        if label.is_empty() { label = j_str(input, "name").trim() }
+        if label.is_empty() { label = provider.clone() }
+        let model_id = j_str(input, "modelId").trim()
+        let base_url = j_str(input, "baseUrl").trim()
+        let api_key = j_str(input, "apiKey").trim()
+        let existing_count = sql"SELECT count(*) FROM model_credentials WHERE user_id = ${ctx.user_id}".scalar<i64>() ?? 0
+        let want_default = j_bool(input, "isDefault", existing_count == 0)
+        if want_default {
+            let _ = try sql"UPDATE model_credentials SET is_default = 0 WHERE user_id = ${ctx.user_id}".exec()
+        }
+        let settings_v = j_get(input, "settings")
+        let settings_json = if settings_v.is_object() { settings_v.encode() } else { "{}" }
+        let id = new_id("mcred")
+        let now = now_iso()
+        let def_i = b2i(want_default)
+        let _ = try sql"INSERT INTO model_credentials(id, user_id, space_id, provider, label, model_id, base_url, api_key, is_default, settings_json, created_at) VALUES($id, ${ctx.user_id}, ${ctx.space_id}, $provider, $label, $model_id, $base_url, $api_key, $def_i, $settings_json, $now)".exec()
+        publish_user_notice(ctx.user_id, "preferences")
+        let row = ModelCredRow {
+            id,
+            provider,
+            label,
+            model_id,
+            base_url,
+            is_default: def_i,
+            settings_json,
+            created_at: now,
+        }
+        return .Some(rpc_ok(format_model_cred(row)))
+    }
+
+    if path == "models/disconnect" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "credentialId") }
+        if !id.is_empty() {
+            let _ = try sql"DELETE FROM model_credentials WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/disconnectPreview" {
+        return .Some(rpc_ok("{\"mainModel\":false,\"otherChoice\":true,\"usedByTotal\":0}"))
+    }
+
+    if path == "models/rename" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "credentialId") }
+        let label = j_str(input, "label").trim()
+        if label.is_empty() { label = j_str(input, "name").trim() }
+        if !id.is_empty() && !label.is_empty() {
+            let _ = try sql"UPDATE model_credentials SET label = $label WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/role" || path == "models/forRole" {
+        return .Some(rpc_ok("{\"primary\":null,\"options\":[]}"))
+    }
+
+    if path == "models/setRole" {
+        let role = j_str(input, "role")
+        if !role.is_empty() {
+            int_kv_set("models:role:${ctx.user_id}:$role", input.encode())
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/media" {
+        return .Some(rpc_ok("{\"image\":{\"selected\":null,\"options\":[]},\"video\":{\"selected\":null,\"options\":[]}}"))
+    }
+
+    if path == "models/setMedia" {
+        int_kv_set("models:media:${ctx.user_id}", input.encode())
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/setDefault" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "credentialId") }
+        if !id.is_empty() {
+            let _ = try sql"UPDATE model_credentials SET is_default = 0 WHERE user_id = ${ctx.user_id}".exec()
+            let _ = try sql"UPDATE model_credentials SET is_default = 1 WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/backups" {
+        let stored = int_kv_get("models:backups:${ctx.user_id}")
+        if stored is .Some(raw) {
+            if !raw.is_empty() { return .Some(rpc_ok(raw)) }
+        }
+        return .Some(rpc_ok("{\"backups\":[]}"))
+    }
+
+    if path == "models/setBackups" {
+        let backups = j_get(input, "backups")
+        let payload = if backups.is_array() { "{\"backups\":${backups.encode()}}" } else { "{\"backups\":[]}" }
+        int_kv_set("models:backups:${ctx.user_id}", payload)
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/saveModelSettings" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "credentialId") }
+        if !id.is_empty() {
+            if j_opt_str(input, "modelId") is .Some(mid) {
+                let _ = try sql"UPDATE model_credentials SET model_id = $mid WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+            }
+            let sjson = input.encode()
+            let _ = try sql"UPDATE model_credentials SET settings_json = $sjson WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "models/probeCatalog" {
+        return .Some(rpc_ok("{\"models\":[]}"))
+    }
+
+    if path == "models/probeCli" {
+        return .Some(rpc_ok("{\"available\":false,\"models\":[]}"))
+    }
+
+    if path == "models/probeOpenAiCompatible" {
+        return .Some(rpc_ok("{\"ok\":true,\"models\":[]}"))
+    }
+
+    if path == "models/testCompatibleModel" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("models/deployment/") {
+        if path.ends_with("list") || path.ends_with("models") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"deployments\":[]}"))
+    }
+
+    if path.starts_with("models/organizationConnections/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("models/") && path.contains("OAuth") {
+        return .Some(rpc_ok("{\"ok\":true,\"authorizationUrl\":\"\"}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Voice
+    // -------------------------------------------------------------------------
+    if path == "voice/status" {
+        if int_kv_get("voice:config:${ctx.user_id}") is .Some(raw) {
+            let v = std.json.Value.parse(raw) ?? .Null
+            if v.is_object() {
+                let configured = j_bool(v, "configured", false)
+                let provider = j_str(v, "provider")
+                let voice = j_str(v, "voice")
+                let speech_model = j_str(v, "speechModel")
+                let realtime_model = j_str(v, "realtimeModel")
+                let c_str = if configured { "true" } else { "false" }
+                let p_json = if provider.is_empty() { "null" } else { j_quote(provider) }
+                let v_json = if voice.is_empty() { "null" } else { j_quote(voice) }
+                let sm_json = if speech_model.is_empty() { "null" } else { j_quote(speech_model) }
+                let rm_json = if realtime_model.is_empty() { "null" } else { j_quote(realtime_model) }
+                return .Some(rpc_ok("{\"configured\":$c_str,\"realtimeAvailable\":false,\"speechAvailable\":$c_str,\"provider\":$p_json,\"voice\":$v_json,\"speechModel\":$sm_json,\"realtimeModel\":$rm_json}"))
+            }
+        }
+        return .Some(rpc_ok("{\"configured\":false,\"realtimeAvailable\":false,\"speechAvailable\":false,\"provider\":null,\"voice\":null,\"speechModel\":null,\"realtimeModel\":null}"))
+    }
+
+    if path == "voice/catalog" || path == "voice/voices" || path == "voice/credentials" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "voice/models" {
+        return .Some(rpc_ok("{\"speech\":[],\"realtime\":[]}"))
+    }
+
+    if path == "voice/lookupVoice" {
+        return .Some(rpc_ok("{\"voice\":null}"))
+    }
+
+    if path == "voice/connect" {
+        let provider = j_str(input, "provider")
+        if provider.is_empty() { provider = "openai" }
+        let voice = j_str(input, "voice")
+        let speech_model = j_str(input, "speechModel")
+        let realtime_model = j_str(input, "realtimeModel")
+        let payload = "{\"configured\":true,\"provider\":${j_quote(provider)},\"voice\":${j_quote(voice)},\"speechModel\":${j_quote(speech_model)},\"realtimeModel\":${j_quote(realtime_model)}}"
+        int_kv_set("voice:config:${ctx.user_id}", payload)
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true,\"configured\":true}"))
+    }
+
+    if path == "voice/disconnect" {
+        int_kv_del("voice:config:${ctx.user_id}")
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "voice/prepare" {
+        return .Some(rpc_ok("{\"ok\":true,\"ready\":true}"))
+    }
+
+    if path == "voice/setVoice" || path == "voice/setSpeechModel" || path == "voice/setRealtimeModel" {
+        let raw = int_kv_get("voice:config:${ctx.user_id}") ?? "{}"
+        let v = std.json.Value.parse(raw) ?? .Null
+        let configured = j_bool(v, "configured", false)
+        let provider = j_str(v, "provider")
+        let voice = j_str(v, "voice")
+        let speech_model = j_str(v, "speechModel")
+        let realtime_model = j_str(v, "realtimeModel")
+        if path == "voice/setVoice" {
+            voice = j_str(input, "voice")
+        } else if path == "voice/setSpeechModel" {
+            speech_model = j_str(input, "speechModel")
+            if speech_model.is_empty() { speech_model = j_str(input, "model") }
+        } else {
+            realtime_model = j_str(input, "realtimeModel")
+            if realtime_model.is_empty() { realtime_model = j_str(input, "model") }
+        }
+        let c_str = if configured { "true" } else { "false" }
+        let payload = "{\"configured\":$c_str,\"provider\":${j_quote(provider)},\"voice\":${j_quote(voice)},\"speechModel\":${j_quote(speech_model)},\"realtimeModel\":${j_quote(realtime_model)}}"
+        int_kv_set("voice:config:${ctx.user_id}", payload)
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Connections
+    // -------------------------------------------------------------------------
+    if path == "connections/list" {
+        let rows = sql"SELECT id, provider, name, status, meta_json, created_at FROM connections WHERE user_id = ${ctx.user_id} ORDER BY created_at DESC".query_as<ConnectionRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let display = if r.name.is_empty() { r.provider.clone() } else { r.name.clone() }
+            items.push("{\"id\":${j_quote(r.id)},\"connectorId\":${j_quote(r.provider)},\"provider\":${j_quote(r.provider)},\"status\":${j_quote(r.status)},\"organization\":false,\"manageable\":true,\"displayName\":${j_quote(display)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "connections/catalog" {
+        let rows = sql"SELECT id, provider, name, status, meta_json, created_at FROM connections WHERE user_id = ${ctx.user_id} AND status = 'connected'".query_as<ConnectionRow>() ?? []
+        let connected: Vec<str> = []
+        for r in rows {
+            connected.push(r.provider.lower())
+        }
+        let items: Vec<str> = [
+            catalog_entry_json("Gmail", "Read and send email with Gmail", "gmail", has_connected_provider(connected, "gmail")),
+            catalog_entry_json("Google Calendar", "View and schedule events on Google Calendar", "google-calendar", has_connected_provider(connected, "google-calendar")),
+            catalog_entry_json("GitHub", "Inspect repositories, issues, and pull requests", "github", has_connected_provider(connected, "github")),
+            catalog_entry_json("Slack", "Read and post messages in Slack workspaces", "slack", has_connected_provider(connected, "slack")),
+            catalog_entry_json("Linear", "Track and update Linear issues and projects", "linear", has_connected_provider(connected, "linear")),
+            catalog_entry_json("Notion", "Search and edit Notion pages and databases", "notion", has_connected_provider(connected, "notion")),
+        ]
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "connections/begin" {
+        let provider = j_str(input, "provider").trim()
+        if provider.is_empty() { provider = j_str(input, "connectorId").trim() }
+        if provider.is_empty() { provider = j_str(input, "slug").trim() }
+        if provider.is_empty() { provider = "custom" }
+        let name = j_str(input, "displayName").trim()
+        if name.is_empty() { name = j_str(input, "name").trim() }
+        if name.is_empty() { name = provider.clone() }
+        let id = new_id("conn")
+        let now = now_iso()
+        let _ = try sql"INSERT INTO connections(id, user_id, space_id, provider, name, status, meta_json, created_at) VALUES($id, ${ctx.user_id}, ${ctx.space_id}, $provider, $name, 'pending', '{}', $now)".exec()
+        return .Some(rpc_ok("{\"connectionId\":${j_quote(id)},\"authorizationUrl\":\"\"}"))
+    }
+
+    if path == "connections/complete" {
+        let cid = j_str(input, "connectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        if !cid.is_empty() {
+            let _ = try sql"UPDATE connections SET status = 'connected' WHERE id = $cid AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"connected\"}"))
+    }
+
+    if path == "connections/rename" {
+        let cid = j_str(input, "connectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        let name = j_str(input, "displayName").trim()
+        if name.is_empty() { name = j_str(input, "name").trim() }
+        if !cid.is_empty() && !name.is_empty() {
+            let _ = try sql"UPDATE connections SET name = $name WHERE id = $cid AND user_id = ${ctx.user_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "connections/revoke" {
+        let cid = j_str(input, "connectionId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        if !cid.is_empty() {
+            let _ = try sql"DELETE FROM connections WHERE id = $cid AND user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "connections/tools" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP Servers, Assignments, Clients & Consent
+    // -------------------------------------------------------------------------
+    if path == "mcp/servers/list" {
+        let rows = sql"SELECT id, name, slug, endpoint, transport, tools_json, created_at FROM mcp_servers WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<McpServerRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(format_mcp_server(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mcp/servers/create" || path == "mcp/servers/createForBots" || path == "mcp/servers/save" {
+        let existing_id = j_str(input, "id")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "MCP Server" }
+        let slug = j_str(input, "slug").trim()
+        if slug.is_empty() { slug = slugify_simple(name) }
+        let endpoint = j_str(input, "endpoint").trim()
+        if endpoint.is_empty() { endpoint = j_str(input, "url").trim() }
+        let transport = j_str(input, "transport").trim()
+        if transport.is_empty() { transport = "streamable_http" }
+        let secret = j_str(input, "secret")
+        let now = now_iso()
+
+        let id = existing_id.clone()
+        if path == "mcp/servers/save" && !id.is_empty() {
+            let _ = try sql"UPDATE mcp_servers SET name = $name, slug = $slug, endpoint = $endpoint, transport = $transport, secret = $secret WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        } else {
+            id = new_id("mcp")
+            let _ = try sql"INSERT INTO mcp_servers(id, space_id, name, slug, endpoint, transport, secret, tools_json, created_at) VALUES($id, ${ctx.space_id}, $name, $slug, $endpoint, $transport, $secret, '[]', $now)".exec()
+        }
+
+        if path == "mcp/servers/createForBots" {
+            let bot_ids = j_get(input, "botIds")
+            if bot_ids.is_array() {
+                for i in 0..bot_ids.len() {
+                    if (bot_ids.at(i) ?? .Null).as_str() is .Some(bid) {
+                        if !bid.is_empty() {
+                            let aid = new_id("mcpa")
+                            let _ = try sql"INSERT INTO mcp_assignments(id, space_id, bot_id, server_id, status, created_at) VALUES($aid, ${ctx.space_id}, $bid, $id, 'approved', $now)".exec()
+                        }
+                    }
+                }
+            }
+        }
+
+        let row = McpServerRow {
+            id,
+            name,
+            slug,
+            endpoint,
+            transport,
+            tools_json: "[]",
+            created_at: now,
+        }
+        return .Some(rpc_ok(format_mcp_server(row)))
+    }
+
+    if path == "mcp/servers/update" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "serverId") }
+        if !id.is_empty() {
+            if j_opt_str(input, "name") is .Some(name) {
+                let _ = try sql"UPDATE mcp_servers SET name = $name WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if j_opt_str(input, "slug") is .Some(slug) {
+                let _ = try sql"UPDATE mcp_servers SET slug = $slug WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if j_opt_str(input, "endpoint") is .Some(ep) {
+                let _ = try sql"UPDATE mcp_servers SET endpoint = $ep WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            } else if j_opt_str(input, "url") is .Some(url) {
+                let _ = try sql"UPDATE mcp_servers SET endpoint = $url WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if j_opt_str(input, "transport") is .Some(tr) {
+                let _ = try sql"UPDATE mcp_servers SET transport = $tr WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if j_opt_str(input, "secret") is .Some(sec) {
+                let _ = try sql"UPDATE mcp_servers SET secret = $sec WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(id)}}"))
+    }
+
+    if path == "mcp/servers/remove" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "serverId") }
+        if !id.is_empty() {
+            let _ = try sql"DELETE FROM mcp_assignments WHERE server_id = $id AND space_id = ${ctx.space_id}".exec()
+            let _ = try sql"DELETE FROM mcp_servers WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mcp/servers/tools" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "serverId") }
+        if !id.is_empty() {
+            let tools = sql"SELECT tools_json FROM mcp_servers WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+            if tools is .Some(t) {
+                let parsed = std.json.Value.parse(t) ?? .Null
+                if parsed.is_array() {
+                    return .Some(rpc_ok(t))
+                }
+            }
+        }
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "mcp/servers/test" {
+        return .Some(rpc_ok("{\"ok\":true,\"tools\":[]}"))
+    }
+
+    if path == "mcp/servers/connect" {
+        return .Some(rpc_ok("{\"ok\":true,\"connected\":true,\"authorizationUrl\":\"\"}"))
+    }
+
+    if path == "mcp/servers/agents" {
+        let sid = j_str(input, "serverId")
+        if sid.is_empty() { sid = j_str(input, "id") }
+        let rows = sql"SELECT id, bot_id, server_id, status FROM mcp_assignments WHERE server_id = $sid AND space_id = ${ctx.space_id}".query_as<McpAssignmentRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(j_quote(r.bot_id))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mcp/servers/spaceAccess" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mcp/assignments/list" {
+        let bot_id = j_str(input, "botId")
+        let rows: Vec<McpAssignmentRow> = if bot_id.is_empty() {
+            sql"SELECT id, bot_id, server_id, status FROM mcp_assignments WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<McpAssignmentRow>() ?? []
+        } else {
+            sql"SELECT id, bot_id, server_id, status FROM mcp_assignments WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id ORDER BY created_at DESC".query_as<McpAssignmentRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"serverId\":${j_quote(r.server_id)},\"allowAllTools\":true,\"allowedTools\":[]}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mcp/assignments/all" {
+        let rows = sql"SELECT id, bot_id, server_id, status FROM mcp_assignments WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<McpAssignmentRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"serverId\":${j_quote(r.server_id)},\"status\":${j_quote(r.status)},\"allowAllTools\":true,\"allowedTools\":[]}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mcp/assignments/approve" {
+        let bot_id = j_str(input, "botId")
+        let server_id = j_str(input, "serverId")
+        if !bot_id.is_empty() && !server_id.is_empty() {
+            let existing = sql"SELECT id FROM mcp_assignments WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id AND server_id = $server_id LIMIT 1".scalar_opt<str>() ?? .None
+            if existing is .Some(aid) {
+                let _ = try sql"UPDATE mcp_assignments SET status = 'approved' WHERE id = $aid".exec()
+            } else {
+                let aid = new_id("mcpa")
+                let now = now_iso()
+                let _ = try sql"INSERT INTO mcp_assignments(id, space_id, bot_id, server_id, status, created_at) VALUES($aid, ${ctx.space_id}, $bot_id, $server_id, 'approved', $now)".exec()
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mcp/assignments/dismiss" {
+        let id = j_str(input, "id")
+        if !id.is_empty() {
+            let _ = try sql"DELETE FROM mcp_assignments WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        } else {
+            let bot_id = j_str(input, "botId")
+            let server_id = j_str(input, "serverId")
+            if !bot_id.is_empty() && !server_id.is_empty() {
+                let _ = try sql"DELETE FROM mcp_assignments WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id AND server_id = $server_id".exec()
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mcp/assignments/replace" {
+        let bot_id = j_str(input, "botId")
+        if !bot_id.is_empty() {
+            let _ = try sql"DELETE FROM mcp_assignments WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id".exec()
+            let now = now_iso()
+            let sids = j_get(input, "serverIds")
+            if sids.is_array() {
+                for i in 0..sids.len() {
+                    if (sids.at(i) ?? .Null).as_str() is .Some(sid) {
+                        if !sid.is_empty() {
+                            let aid = new_id("mcpa")
+                            let _ = try sql"INSERT INTO mcp_assignments(id, space_id, bot_id, server_id, status, created_at) VALUES($aid, ${ctx.space_id}, $bot_id, $sid, 'approved', $now)".exec()
+                        }
+                    }
+                }
+            }
+            let assigns = j_get(input, "assignments")
+            if assigns.is_array() {
+                for i in 0..assigns.len() {
+                    let entry = assigns.at(i) ?? .Null
+                    let sid = j_str(entry, "serverId")
+                    if !sid.is_empty() {
+                        let aid = new_id("mcpa")
+                        let _ = try sql"INSERT INTO mcp_assignments(id, space_id, bot_id, server_id, status, created_at) VALUES($aid, ${ctx.space_id}, $bot_id, $sid, 'approved', $now)".exec()
+                    }
+                }
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "mcpClients/list" {
+        let rows = sql"SELECT id, name, client_id FROM mcp_clients WHERE user_id = ${ctx.user_id} ORDER BY created_at DESC".query_as<McpClientRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let label = if r.name.is_empty() { r.client_id.clone() } else { r.name.clone() }
+            items.push("{\"id\":${j_quote(r.id)},\"label\":${j_quote(label)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "mcpClients/disconnect" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "clientId") }
+        if !id.is_empty() {
+            let _ = try sql"DELETE FROM mcp_clients WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("mcp/defaultClients/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("mcp/oauth/") {
+        return .Some(rpc_ok("{\"ok\":true,\"authorizationUrl\":\"\"}"))
+    }
+
+    if path == "mcpConsent" || path.starts_with("mcpConsent/") {
+        return .Some(rpc_ok("{\"ok\":true,\"approved\":true}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Messaging & Misc Integrations
+    // -------------------------------------------------------------------------
+    if path == "messaging/status" {
+        return .Some(rpc_ok("{\"enabled\":false,\"providers\":[],\"identities\":[]}"))
+    }
+
+    if path.starts_with("messaging/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("capabilities/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"capabilities\":[]}"))
+    }
+
+    if path.starts_with("marketplace/") {
+        if path.ends_with("list") || path.ends_with("search") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"items\":[]}"))
+    }
+
+    if path.starts_with("credentialProviders/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("cloudAccounts/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("browserSync/") {
+        if path == "browserSync/status" {
+            return .Some(rpc_ok("{\"connected\":false,\"enabled\":false,\"devices\":[]}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("integrationSetup/") {
+        return .Some(rpc_ok("{\"ok\":true,\"ready\":true}"))
+    }
+
+    .None
+}

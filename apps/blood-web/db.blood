@@ -1,0 +1,282 @@
+namespace bloodweb
+
+pub struct SpaceItem {
+    pub id: str,
+    pub name: str,
+}
+
+pub struct BotItem {
+    pub id: str,
+    pub space_id: str,
+    pub name: str,
+    pub title: str,
+    pub color: str,
+    pub preview: str,
+}
+
+pub struct ChatMsg {
+    pub id: i64,
+    pub role: str,
+    pub text: str,
+}
+
+pub struct ListRecord {
+    pub id: i64,
+    pub title: str,
+    pub status: str,
+}
+
+pub struct VaultItem {
+    pub id: i64,
+    pub name: str,
+    pub origin: str,
+    pub value: str,
+}
+
+pub struct RoutineItem {
+    pub id: i64,
+    pub name: str,
+    pub schedule: str,
+    pub active: bool,
+}
+
+priv fn v_str(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn v_int(n: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n)
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(.Text(b)) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .Some(.Int(n)) => "$n",
+        .Some(.Real(f)) => "$f",
+        _ => "",
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(.Int(n)) => n,
+        _ => 0,
+    }
+}
+
+pub fn open_seeded_db() -> bsqlite.Database fails { bsqlite.Error } {
+    provide { std.sys.Fs.Empty } {
+        let db = bsqlite.Database.open_memory_rw()?
+        errdefer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE bots (id TEXT PRIMARY KEY, space_id TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL, color TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE list_records (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, status TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE vault_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, origin TEXT NOT NULL, secret_value TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE routines (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, name TEXT NOT NULL, schedule TEXT NOT NULL, active INTEGER NOT NULL)")?
+
+        // Seed Spaces
+        let _ = db.exec("INSERT INTO spaces(id, name) VALUES ('personal', 'Personal'), ('studio', 'Studio')")?
+
+        // Seed Bots
+        let _ = db.exec("INSERT INTO bots(id, space_id, name, title, color) VALUES ('scout', 'personal', 'Scout', 'Research & Ops', 'blue'), ('writer', 'personal', 'Writer', 'Editorial & Drafting', 'violet'), ('atlas', 'personal', 'Atlas', 'Systems & Code', 'red'), ('research', 'personal', 'Research', 'Deep Dives', 'slate'), ('design', 'personal', 'Design', 'UI & Polish', 'cyan'), ('editor', 'studio', 'Editor', 'Studio Reviewer', 'orange')")?
+
+        // Seed Messages
+        let _ = db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, ?, ?)",
+            [v_str("scout"), v_str("user"), v_str("What's on the launch checklist today?")]
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, ?, ?)",
+            [v_str("scout"), v_str("bot"), v_str("Here is where things stand for today:\n\n| Area | Owner | Status |\n| --- | --- | --- |\n| Local & Server API | Atlas | Ready |\n| Release Builds | Scout | In Progress |\n| Launch Notes | Writer | Drafted |\n\nLet me know if you want to kick off any routines or add a task to Lists.")]
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, ?, ?)",
+            [v_str("writer"), v_str("bot"), v_str("Ready to draft! Ask me for a launch post, summary, or outline whenever you're ready.")]
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, ?, ?)",
+            [v_str("atlas"), v_str("bot"), v_str("Systems online. Here's the quick health check snippet:\n\n```blood\nlet rows = db.query(\"SELECT id, name FROM bots\")?\n```\n\nAsk me for code, architecture notes, or a status table.")]
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, ?, ?)",
+            [v_str("editor"), v_str("bot"), v_str("Welcome to the **Studio** space. Drop a draft here for review.")]
+        )?
+
+        // Seed List Records
+        let _ = db.exec("INSERT INTO list_records(title, status) VALUES ('Finalize release notes', 'done'), ('Verify local & server storage modes', 'done'), ('Review app icon assets', 'done'), ('Prepare GitHub Releases workflow', 'doing'), ('Publish v0.1.0 announcement', 'todo')")?
+
+        // Seed Vault Items
+        let _ = db.exec("INSERT INTO vault_items(name, origin, secret_value) VALUES ('OPENROUTER_API_KEY', 'openrouter.ai', 'sk-or-v1-demo-blood-9f2a'), ('GITHUB_TOKEN', 'github.com', 'ghp_bloodbot_demo_42x9'), ('POSTGRES_URL', 'db.internal', 'postgres://blood:local@127.0.0.1:5432/rakazo')")?
+
+        // Seed Routines
+        let _ = db.exec("INSERT INTO routines(bot_id, name, schedule, active) VALUES ('scout', 'Morning Workspace Digest', 'Weekdays at 9:00 AM', 1), ('atlas', 'Nightly Footprint Benchmark', 'Daily at 2:00 AM', 1), ('writer', 'Weekly Release Notes Draft', 'Fridays at 4:00 PM', 0)")?
+
+        move db
+    }
+}
+
+pub fn db_list_spaces(mut db: bsqlite.Database) -> Vec<SpaceItem> {
+    let out: Vec<SpaceItem> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query("SELECT id, name FROM spaces ORDER BY rowid ASC")) is .Ok(rs) {
+            for i in 0..rs.len() {
+                out.push(SpaceItem { id: cell_str(rs, i, 0), name: cell_str(rs, i, 1) })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_list_bots(mut db: bsqlite.Database) -> Vec<BotItem> {
+    let out: Vec<BotItem> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query("SELECT id, space_id, name, title, color FROM bots ORDER BY rowid ASC")) is .Ok(rs) {
+            for i in 0..rs.len() {
+                let bid = cell_str(rs, i, 0)
+                let preview = ""
+                if (try db.query_params("SELECT text FROM messages WHERE bot_id = ? ORDER BY id DESC LIMIT 1", [v_str(bid)])) is .Ok(prs) {
+                    if prs.len() > 0 {
+                        preview = cell_str(prs, 0, 0).replace("\n", " ")
+                    }
+                }
+                out.push(BotItem {
+                    id: bid,
+                    space_id: cell_str(rs, i, 1),
+                    name: cell_str(rs, i, 2),
+                    title: cell_str(rs, i, 3),
+                    color: cell_str(rs, i, 4),
+                    preview,
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_list_messages(mut db: bsqlite.Database, bot_id: str) -> Vec<ChatMsg> {
+    let out: Vec<ChatMsg> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query_params("SELECT id, role, text FROM messages WHERE bot_id = ? ORDER BY id ASC", [v_str(bot_id)])) is .Ok(rs) {
+            for i in 0..rs.len() {
+                out.push(ChatMsg {
+                    id: cell_i64(rs, i, 0),
+                    role: cell_str(rs, i, 1),
+                    text: cell_str(rs, i, 2),
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_send_message(mut db: bsqlite.Database, bot_id: str, bot_name: str, user_text: str) {
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, 'user', ?)",
+            [v_str(bot_id), v_str(user_text)]
+        )
+        let lower = user_text.lower()
+        let reply = if lower.contains("code") || lower.contains("blood") || lower.contains("example") {
+            "Here is a snippet from **$bot_name**:\n\n```blood\npub fn greet(name: str) -> str {\n    \"Hello, $$name!\"\n}\n```\n\n- Zero runtime dependencies\n- Ready to drop into your workspace"
+        } else if lower.contains("table") || lower.contains("status") || lower.contains("footprint") {
+            "Current status from **$bot_name**:\n\n| Service | Footprint | Status |\n| --- | --- | --- |\n| Local API | 10.7 MiB RAM | Healthy |\n| Server API | 4.6 MiB RAM | Healthy |\n| Web Client | Single bundle | Healthy |"
+        } else {
+            "Got it — **$bot_name** noted: *\"$user_text\"*.\n\nLet me know if you want me to draft code, summarize into a table, or add a follow-up task."
+        }
+        let _ = try db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, 'bot', ?)",
+            [v_str(bot_id), v_str(reply)]
+        )
+    }
+}
+
+pub fn db_create_bot(mut db: bsqlite.Database, space_id: str, name: str, color: str, idx: u64) -> str {
+    let id = "bot_$idx"
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params(
+            "INSERT INTO bots(id, space_id, name, title, color) VALUES (?, ?, ?, 'Assistant', ?)",
+            [v_str(id), v_str(space_id), v_str(name), v_str(color)]
+        )
+        let _ = try db.exec_params(
+            "INSERT INTO messages(bot_id, role, text) VALUES (?, 'bot', ?)",
+            [v_str(id), v_str("Hi, I'm **$name**. How can I help?")]
+        )
+    }
+    id
+}
+
+pub fn db_list_records(mut db: bsqlite.Database) -> Vec<ListRecord> {
+    let out: Vec<ListRecord> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query("SELECT id, title, status FROM list_records ORDER BY id ASC")) is .Ok(rs) {
+            for i in 0..rs.len() {
+                out.push(ListRecord { id: cell_i64(rs, i, 0), title: cell_str(rs, i, 1), status: cell_str(rs, i, 2) })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_cycle_record(mut db: bsqlite.Database, id: i64, current: str) {
+    let next = if current == "todo" { "doing" } else if current == "doing" { "done" } else { "todo" }
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params("UPDATE list_records SET status = ? WHERE id = ?", [v_str(next), v_int(id)])
+    }
+}
+
+pub fn db_add_record(mut db: bsqlite.Database, title: str) {
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params("INSERT INTO list_records(title, status) VALUES (?, 'todo')", [v_str(title)])
+    }
+}
+
+pub fn db_list_vault(mut db: bsqlite.Database) -> Vec<VaultItem> {
+    let out: Vec<VaultItem> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query("SELECT id, name, origin, secret_value FROM vault_items ORDER BY id ASC")) is .Ok(rs) {
+            for i in 0..rs.len() {
+                out.push(VaultItem {
+                    id: cell_i64(rs, i, 0),
+                    name: cell_str(rs, i, 1),
+                    origin: cell_str(rs, i, 2),
+                    value: cell_str(rs, i, 3),
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_add_vault(mut db: bsqlite.Database, name: str, value: str) {
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params(
+            "INSERT INTO vault_items(name, origin, secret_value) VALUES (?, 'local', ?)",
+            [v_str(name), v_str(value)]
+        )
+    }
+}
+
+pub fn db_list_routines(mut db: bsqlite.Database) -> Vec<RoutineItem> {
+    let out: Vec<RoutineItem> = []
+    provide { std.sys.Fs.Empty } {
+        if (try db.query("SELECT id, name, schedule, active FROM routines ORDER BY id ASC")) is .Ok(rs) {
+            for i in 0..rs.len() {
+                out.push(RoutineItem {
+                    id: cell_i64(rs, i, 0),
+                    name: cell_str(rs, i, 1),
+                    schedule: cell_str(rs, i, 2),
+                    active: cell_i64(rs, i, 3) != 0,
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn db_toggle_routine(mut db: bsqlite.Database, id: i64, active: bool) {
+    let next: i64 = if active { 0 } else { 1 }
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params("UPDATE routines SET active = ? WHERE id = ?", [v_int(next), v_int(id)])
+    }
+}

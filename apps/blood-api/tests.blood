@@ -1,0 +1,208 @@
+namespace bloodapi
+
+priv fn call_rpc(srv: http.TestServer, token: str, space: str, path: str, json_args: str) -> http.TestRes needs { http.Exchange } {
+    let req = http.TestReq.post("/rpc/$path")
+        .body_json("{\"json\":$json_args}")
+    if !token.is_empty() {
+        req = req.header("authorization", "Bearer $token")
+    }
+    if !space.is_empty() {
+        req = req.header("x-rakazo-space-id", space)
+    }
+    srv.call(req)
+}
+
+priv fn unwrap_rpc(res: http.TestRes) -> std.json.Value {
+    let txt = res.body_text() ?? ""
+    let root = std.json.Value.parse(txt) ?? .Null
+    j_get(root, "json")
+}
+
+test "health, auth lifecycle, demo seed, spaces, bots, and chat send/reply work end-to-end" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        StaticConfig(AppConfig { demo: true, open_registration: true, phone_pairing: true }),
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        BloodApiExchange,
+    } {
+        init_schema()?
+        seed_demo_data()?
+        let srv = http.TestServer.new()?
+
+        // 1. Health & capabilities
+        let h = srv.get("/health")
+        assert h.status == 200u16
+        assert (h.body_text() ?? "").contains("blood-api")
+
+        let cap = srv.get("/api/auth/capabilities")
+        assert cap.status == 200u16
+        let cap_j = std.json.Value.parse(cap.body_text() ?? "") ?? .Null
+        assert j_bool(cap_j, "passwordAuth", false)
+        assert j_bool(cap_j, "registrationOpen", false)
+
+        // 2. Sign in with seeded demo account
+        let login = srv.call(
+            http.TestReq.post("/api/auth/sign-in/email")
+                .body_json("{\"email\":\"demo@example.test\",\"password\":\"demo-password-1234\"}")
+        )
+        assert login.status == 200u16
+        let token = login.header("set-auth-token") ?? ""
+        assert !token.is_empty()
+
+        // 3. me & preferences/update
+        let me_res = call_rpc(srv, token, "", "me", "{}")
+        assert me_res.status == 200u16
+        let me_j = unwrap_rpc(me_res)
+        assert j_str(me_j, "email") == "demo@example.test"
+
+        let pref_res = call_rpc(srv, token, "", "preferences/update", "{\"botAvatarSet\":\"matte\"}")
+        assert pref_res.status == 200u16
+        assert j_str(unwrap_rpc(pref_res), "botAvatarSet") == "matte"
+
+        // 4. spaces/list
+        let sp_res = call_rpc(srv, token, "", "spaces/list", "{}")
+        assert sp_res.status == 200u16
+        let sp_j = unwrap_rpc(sp_res)
+        let cur_space = j_str(j_get(sp_j, "current"), "id")
+        assert cur_space == "spc_personal"
+        assert j_get(sp_j, "spaces").len() >= 2
+
+        // 5. bots/create & bots/get & bots/update
+        let b_res = call_rpc(srv, token, cur_space, "bots/create", "{\"name\":\"Helper\",\"color\":\"#22C55E::shape_2\",\"notifyOnFinish\":false}")
+        assert b_res.status == 200u16
+        let new_bot_id = j_str(unwrap_rpc(b_res), "id")
+        assert !new_bot_id.is_empty()
+
+        let b_get = call_rpc(srv, token, cur_space, "bots/get", "{\"botId\":${j_quote(new_bot_id)}}")
+        assert b_get.status == 200u16
+        assert j_str(unwrap_rpc(b_get), "name") == "Helper"
+
+        // 6. threads/get & threads/send & threads/pins & threads/react & threads/createReplyPage
+        let tg = call_rpc(srv, token, cur_space, "threads/get", "{\"botId\":\"bot_scout\"}")
+        assert tg.status == 200u16
+        let tg_j = unwrap_rpc(tg)
+        assert j_get(tg_j, "messages").len() >= 2
+
+        let ts = call_rpc(srv, token, cur_space, "threads/send", "{\"botId\":\"bot_scout\",\"text\":\"Give me a status table for BloodBot\",\"clientNonce\":\"nonce-1\"}")
+        assert ts.status == 200u16
+
+        let tg2 = call_rpc(srv, token, cur_space, "threads/get", "{\"botId\":\"bot_scout\"}")
+        let msgs = j_get(unwrap_rpc(tg2), "messages")
+        assert msgs.len() >= 4
+
+        let last_msg_id = j_str(msgs.at(msgs.len() - 1) ?? .Null, "id")
+        let pin_r = call_rpc(srv, token, cur_space, "threads/setPin", "{\"botId\":\"bot_scout\",\"messageId\":${j_quote(last_msg_id)},\"pinned\":true}")
+        assert pin_r.status == 200u16
+        let pins_r = call_rpc(srv, token, cur_space, "threads/pins", "{\"botId\":\"bot_scout\"}")
+        assert pins_r.status == 200u16
+        assert unwrap_rpc(pins_r).len() >= 1
+
+        let rp = call_rpc(srv, token, cur_space, "threads/createReplyPage", "{\"botId\":\"bot_scout\",\"messageId\":${j_quote(last_msg_id)}}")
+        assert rp.status == 200u16
+        let page_id = j_str(unwrap_rpc(rp), "pageId")
+        assert !page_id.is_empty()
+
+        let pg = call_rpc(srv, token, cur_space, "pages/get", "{\"pageId\":${j_quote(page_id)}}")
+        assert pg.status == 200u16
+    }
+}
+
+test "workspace apps, routines, vault, security, integrations, computers, and meetings all respond cleanly" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        StaticConfig(AppConfig { demo: true }),
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        BloodApiExchange,
+    } {
+        init_schema()?
+        seed_demo_data()?
+        let srv = http.TestServer.new()?
+
+        let login = srv.call(
+            http.TestReq.post("/api/auth/sign-in/email")
+                .body_json("{\"email\":\"demo@example.test\",\"password\":\"demo-password-1234\"}")
+        )
+        let token = login.header("set-auth-token") ?? ""
+        let sp = "spc_personal"
+
+        // Collections & records
+        let cl = call_rpc(srv, token, sp, "collections/list", "{}")
+        assert cl.status == 200u16
+        assert unwrap_rpc(cl).len() >= 1
+
+        let rl = call_rpc(srv, token, sp, "collections/records/list", "{\"collectionId\":\"col_launch\"}")
+        assert rl.status == 200u16
+        assert unwrap_rpc(rl).len() >= 3
+
+        let rs = call_rpc(srv, token, sp, "collections/records/save", "{\"collectionId\":\"col_launch\",\"values\":{\"title\":\"Verify E2E\",\"status\":\"done\"}}")
+        assert rs.status == 200u16
+
+        // Calendar
+        let cal = call_rpc(srv, token, sp, "calendar/range", "{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2027-01-01T00:00:00Z\"}")
+        assert cal.status == 200u16
+        assert unwrap_rpc(cal).len() >= 1
+
+        let cal_c = call_rpc(srv, token, sp, "calendar/createEntry", "{\"title\":\"Ship v1\",\"startsAt\":\"2026-12-31T10:00:00Z\",\"allDay\":false,\"status\":\"planned\"}")
+        assert cal_c.status == 200u16
+
+        // Mail & labels
+        let mb = call_rpc(srv, token, sp, "mail/mailboxes", "{}")
+        assert mb.status == 200u16
+        assert unwrap_rpc(mb).len() >= 1
+
+        let mt = call_rpc(srv, token, sp, "mail/threads", "{\"folder\":\"inbox\"}")
+        assert mt.status == 200u16
+        assert j_get(unwrap_rpc(mt), "threads").len() >= 1
+
+        let ml = call_rpc(srv, token, sp, "mail/labels/list", "{\"mailboxId\":\"mb_primary\"}")
+        assert ml.status == 200u16
+        assert unwrap_rpc(ml).len() >= 2
+
+        // Vault, API keys, approvals, trusted sites
+        let vl = call_rpc(srv, token, sp, "vault/list", "{\"scope\":\"account\"}")
+        assert vl.status == 200u16
+        assert unwrap_rpc(vl).len() >= 1
+
+        let vp = call_rpc(srv, token, sp, "vault/put", "{\"scope\":\"account\",\"destination\":{\"name\":\"GITHUB_TOKEN\",\"origin\":\"github.com\",\"auth\":{\"type\":\"bearer\"}},\"value\":\"ghp_demo123\",\"title\":\"GitHub\"}")
+        assert vp.status == 200u16
+
+        let vr = call_rpc(srv, token, sp, "vault/reveal", "{\"scope\":\"account\",\"name\":\"GITHUB_TOKEN\"}")
+        assert vr.status == 200u16
+        assert j_str(unwrap_rpc(vr), "value") == "ghp_demo123"
+
+        let ar = call_rpc(srv, token, sp, "approvalRules/set", "{\"scope\":\"account\",\"matchKind\":\"tool\",\"matchValue\":\"shell\",\"effect\":\"always_allow\"}")
+        assert ar.status == 200u16
+        let arl = call_rpc(srv, token, sp, "approvalRules/list", "{\"scope\":\"account\"}")
+        assert arl.status == 200u16
+        assert unwrap_rpc(arl).len() >= 1
+
+        let tls = call_rpc(srv, token, sp, "trustedLinkSites/list", "{}")
+        assert tls.status == 200u16
+        assert unwrap_rpc(tls).len() >= 1
+
+        // Routines, memory, scratchpad
+        let rt = call_rpc(srv, token, sp, "routines/list", "{\"botId\":\"bot_scout\"}")
+        assert rt.status == 200u16
+        assert unwrap_rpc(rt).len() >= 1
+
+        let mem = call_rpc(srv, token, sp, "memory/list", "{\"scope\":\"user\"}")
+        assert mem.status == 200u16
+        assert unwrap_rpc(mem).len() >= 1
+
+        // Models, connections, MCP, computer, meetings
+        assert call_rpc(srv, token, sp, "models/credentials", "{}").status == 200u16
+        assert call_rpc(srv, token, sp, "connections/catalog", "{}").status == 200u16
+        assert call_rpc(srv, token, sp, "mcp/servers/list", "{}").status == 200u16
+        assert call_rpc(srv, token, sp, "computer/status", "{\"botId\":\"bot_scout\"}").status == 200u16
+        assert call_rpc(srv, token, sp, "meetings/list", "{\"botId\":\"bot_scout\"}").status == 200u16
+        assert call_rpc(srv, token, sp, "runs/list", "{\"filter\":\"recent\"}").status == 200u16
+        assert call_rpc(srv, token, sp, "onboarding/checklist", "{}").status == 200u16
+        assert call_rpc(srv, token, sp, "usage/summary", "{}").status == 200u16
+    }
+}

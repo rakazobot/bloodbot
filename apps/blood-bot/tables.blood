@@ -62,16 +62,14 @@ priv fn parse_table(lines:Vec<str>,at:u64) -> Option<ChatTable> {
 }
 
 priv fn table_value(mut v:ui.View<Msg>,t:Theme,key:str,cell:str,heading:bool,align:ui.TextAlign) {
-    let value=cell.clone()
+    let value=strip_inline_md(cell)
     let face=if heading {1u8} else {0u8}
     if cell.len()>4 && cell.starts_with("**") && cell.ends_with("**") {
-        value=cell[2..cell.len()-2].clone()
-        face=1
-    } else if cell.len()>2 && cell.starts_with("`") && cell.ends_with("`") {
-        value=cell[1..cell.len()-1].clone()
+        face=ui.FACE_BOLD
+    } else if cell.contains("`") {
         face=ui.FACE_MONO
     }
-    v.text_box(key,value,.Fill,.Hug,v.style(ui.Style {font:ui.Font.sized(14.0,face),text_align:.Some(align),color:.Some(t.ink)}))
+    v.text_box(key,value,.Fill,.Hug,v.style(ui.Style {font:ui.Font.sized(13.5,face),text_align:.Some(align),color:.Some(t.ink)}))
 }
 
 priv fn draw_table(mut v:ui.View<Msg>,t:Theme,tab:ChatTable,width:f32) {

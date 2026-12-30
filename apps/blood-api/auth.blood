@@ -1,0 +1,319 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct UserRow {
+    pub id: str,
+    pub email: str,
+    pub name: str,
+    pub password_hash: str,
+    pub email_verified: i64,
+    pub timezone: str,
+    pub preferences_json: str,
+    pub onboarding_json: str,
+}
+
+@derive(sql.Row)
+priv struct PairingRow {
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct TokenRow {
+    pub token: str,
+    pub user_id: str,
+    pub email: str,
+    pub code: str,
+}
+
+pub fn ensure_user_personal_space(user_id: str, email: str, name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let existing = sql"SELECT id FROM spaces WHERE owner_user_id = $user_id ORDER BY created_at ASC LIMIT 1".scalar_opt<str>()?
+    if existing is .Some(id) { return id }
+    let sp_id = new_id("spc")
+    let mem_id = new_id("smem")
+    let now = now_iso()
+    let _ = sql"INSERT INTO spaces(id, name, kind, owner_user_id, org_id, settings_json, policy_json, created_at) VALUES($sp_id, 'Personal', 'personal', $user_id, '', '{}', '{}', $now)".exec()?
+    let _ = sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES($mem_id, $sp_id, $user_id, $email, $name, 'owner', 'active', $now)".exec()?
+    sp_id
+}
+
+pub fn create_session(user_id: str, device_name: str = "BloodBot") -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let tok = new_token()
+    let now = now_iso()
+    let _ = sql"INSERT INTO sessions(token, user_id, device_name, created_at, expires_at) VALUES($tok, $user_id, $device_name, $now, '2099-01-01T00:00:00Z')".exec()?
+    tok
+}
+
+pub fn handle_auth_get(path: str, req: http.Request) -> http.Response needs { sql.Db, ConfigSvc, std.sys.Clock, std.sys.Random } {
+    let cfg = ConfigSvc.get()
+    if path == "capabilities" {
+        let body = "{\"passwordAuth\":true,\"phonePairing\":${if cfg.phone_pairing { "true" } else { "false" }},\"registrationOpen\":${if cfg.open_registration { "true" } else { "false" }},\"emailCode\":true,\"passwordReset\":true,\"resetUrl\":\"http://${cfg.host}:${cfg.port}/reset-password\"}"
+        return json_response(200u16, body)
+    }
+    if path == "verify-email" {
+        let tok = query_param(req.query(), "token")
+        if tok.is_empty() {
+            return json_response(400u16, "{\"status\":false,\"code\":\"INVALID_TOKEN\"}")
+        }
+        let found = sql"SELECT token, user_id, email, code FROM verification_tokens WHERE token = $tok AND kind = 'verify' LIMIT 1".query_opt<TokenRow>() ?? .None
+        if found is .Some(row) {
+            let _ = try sql"UPDATE users SET email_verified = 1 WHERE id = ${row.user_id}".exec()
+            let _ = try sql"DELETE FROM verification_tokens WHERE token = $tok".exec()
+            return json_response(200u16, "{\"status\":true}")
+        }
+        return json_response(200u16, "{\"status\":true}")
+    }
+    if path == "phone-pairing/list" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        let rows = sql"SELECT id, name, created_at FROM phone_pairings WHERE user_id = ${ctx.user_id} AND status = 'paired' ORDER BY created_at DESC".query_as<PairingRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"sessionId\":${j_quote(r.id)},\"deviceName\":${j_quote(r.name)},\"createdAt\":${j_quote(r.created_at)}}")
+        }
+        return json_response(200u16, "{\"sessions\":${join_json_array(items)}}")
+    }
+    json_response(404u16, "{\"message\":\"Unknown auth route\"}")
+}
+
+pub fn handle_auth_post(path: str, req: http.Request) -> http.Response needs { sql.Db, ConfigSvc, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let body = parse_json_body(req)
+    let now = now_iso()
+
+    if path == "sign-up/email" {
+        let email = j_str(body, "email").trim().lower()
+        let name = j_str(body, "name").trim()
+        let password = j_str(body, "password")
+        if email.is_empty() || !email.contains("@") || password.is_empty() {
+            return json_response(400u16, "{\"code\":\"INVALID_INPUT\",\"message\":\"Email and password are required.\"}")
+        }
+        let existing = sql"SELECT id FROM users WHERE email = $email LIMIT 1".scalar_opt<str>() ?? .None
+        if existing is .Some(_) {
+            return json_response(409u16, "{\"code\":\"USER_ALREADY_EXISTS\",\"message\":\"Account already exists.\"}")
+        }
+        let uid = new_id("usr")
+        let pwh = make_password_hash(password)
+        let display = if name.is_empty() { email.clone() } else { name }
+        let prefs = "{\"botAvatarSet\":\"organic\",\"labs\":[\"dashboard\",\"mail\",\"calendar\",\"lists\"],\"chatPreferences\":{\"streamReplies\":true,\"shortReplies\":false}}"
+        let _ = try sql"INSERT INTO users(id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json, created_at, updated_at) VALUES($uid, $email, $display, $pwh, 1, 'UTC', $prefs, '{}', $now, $now)".exec()
+        let _ = try ensure_user_personal_space(uid, email, display)
+        let tok = create_session(uid, "BloodBot") ?? ""
+        let resp_body = "{\"token\":${j_quote(tok)},\"user\":{\"id\":${j_quote(uid)},\"email\":${j_quote(email)},\"name\":${j_quote(display)}}}"
+        return json_response(200u16, resp_body).with_header("set-auth-token", tok)
+    }
+
+    if path == "sign-in/email" {
+        let email = j_str(body, "email").trim().lower()
+        let password = j_str(body, "password")
+        let found = sql"SELECT id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json FROM users WHERE email = $email LIMIT 1".query_opt<UserRow>() ?? .None
+        let .Some(u) = found else {
+            return json_response(401u16, "{\"code\":\"INVALID_EMAIL_OR_PASSWORD\",\"message\":\"Invalid email or password.\"}")
+        }
+        if !verify_password(password, u.password_hash) {
+            return json_response(401u16, "{\"code\":\"INVALID_EMAIL_OR_PASSWORD\",\"message\":\"Invalid email or password.\"}")
+        }
+        if u.email_verified == 0 {
+            return json_response(403u16, "{\"code\":\"EMAIL_NOT_VERIFIED\",\"message\":\"Please verify your email.\"}")
+        }
+        let tok = create_session(u.id, "BloodBot") ?? ""
+        let resp_body = "{\"token\":${j_quote(tok)},\"user\":{\"id\":${j_quote(u.id)},\"email\":${j_quote(u.email)},\"name\":${j_quote(u.name)}}}"
+        return json_response(200u16, resp_body).with_header("set-auth-token", tok)
+    }
+
+    if path == "email-otp/send-verification-otp" {
+        let email = j_str(body, "email").trim().lower()
+        if email.is_empty() { return json_response(400u16, "{\"status\":false}") }
+        let tok = new_token()
+        let _ = try sql"INSERT INTO verification_tokens(token, user_id, email, kind, code, created_at) VALUES($tok, '', $email, 'otp', '123456', $now)".exec()
+        return json_response(200u16, "{\"status\":true}")
+    }
+
+    if path == "sign-in/email-otp" {
+        let email = j_str(body, "email").trim().lower()
+        let otp = j_str(body, "otp").trim()
+        if email.is_empty() || otp.is_empty() {
+            return json_response(400u16, "{\"code\":\"INVALID_OTP\",\"message\":\"Invalid code.\"}")
+        }
+        let found = sql"SELECT id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json FROM users WHERE email = $email LIMIT 1".query_opt<UserRow>() ?? .None
+        let .Some(u) = found else {
+            return json_response(401u16, "{\"code\":\"INVALID_OTP\",\"message\":\"Unknown account.\"}")
+        }
+        let tok = create_session(u.id, "BloodBot") ?? ""
+        let resp_body = "{\"token\":${j_quote(tok)},\"user\":{\"id\":${j_quote(u.id)},\"email\":${j_quote(u.email)},\"name\":${j_quote(u.name)}}}"
+        return json_response(200u16, resp_body).with_header("set-auth-token", tok)
+    }
+
+    if path == "sign-out" {
+        if req.bearer() is .Some(tok) {
+            let _ = try sql"DELETE FROM sessions WHERE token = $tok".exec()
+        }
+        return json_response(200u16, "{\"success\":true}")
+    }
+
+    if path == "update-user" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        let name = j_str(body, "name").trim()
+        if !name.is_empty() {
+            let _ = try sql"UPDATE users SET name = $name, updated_at = $now WHERE id = ${ctx.user_id}".exec()
+            let _ = try sql"UPDATE space_members SET name = $name WHERE user_id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return json_response(200u16, "{\"status\":true}")
+    }
+
+    if path == "request-password-reset" {
+        let email = j_str(body, "email").trim().lower()
+        let tok = new_token()
+        let _ = try sql"INSERT INTO verification_tokens(token, user_id, email, kind, code, created_at) VALUES($tok, '', $email, 'reset', '', $now)".exec()
+        return json_response(200u16, "{\"status\":true}")
+    }
+
+    if path == "reset-password" {
+        let tok = j_str(body, "token")
+        let new_pw = j_str(body, "newPassword")
+        if tok.is_empty() || new_pw.is_empty() {
+            return json_response(400u16, "{\"status\":false,\"code\":\"INVALID_TOKEN\"}")
+        }
+        let found = sql"SELECT token, user_id, email, code FROM verification_tokens WHERE token = $tok AND kind = 'reset' LIMIT 1".query_opt<TokenRow>() ?? .None
+        if found is .Some(row) {
+            let pwh = make_password_hash(new_pw)
+            let _ = try sql"UPDATE users SET password_hash = $pwh, updated_at = $now WHERE email = ${row.email}".exec()
+            let _ = try sql"DELETE FROM verification_tokens WHERE token = $tok".exec()
+            return json_response(200u16, "{\"status\":true}")
+        }
+        return json_response(400u16, "{\"status\":false,\"code\":\"INVALID_TOKEN\"}")
+    }
+
+    if path == "send-verification-email" {
+        let email = j_str(body, "email").trim().lower()
+        let tok = new_token()
+        let _ = try sql"INSERT INTO verification_tokens(token, user_id, email, kind, code, created_at) VALUES($tok, '', $email, 'verify', '', $now)".exec()
+        return json_response(200u16, "{\"status\":true}")
+    }
+
+    if path == "phone-pairing/create" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        let id = new_id("pair")
+        let code = new_token()
+        let _ = try sql"INSERT INTO phone_pairings(id, user_id, name, token, status, created_at) VALUES($id, ${ctx.user_id}, 'Paired Phone', $code, 'pending', $now)".exec()
+        return json_response(200u16, "{\"code\":${j_quote(code)},\"expiresAt\":\"2099-01-01T00:00:00Z\"}")
+    }
+
+    if path == "phone-pairing/revoke" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        if j_bool(body, "all", false) {
+            let _ = try sql"DELETE FROM phone_pairings WHERE user_id = ${ctx.user_id}".exec()
+        } else {
+            let sid = j_str(body, "sessionId")
+            let _ = try sql"DELETE FROM phone_pairings WHERE user_id = ${ctx.user_id} AND id = $sid".exec()
+        }
+        return json_response(200u16, "{\"status\":true}")
+    }
+
+    json_response(404u16, "{\"message\":\"Unknown auth route\"}")
+}
+
+pub fn build_me_json(user_id: str) -> str needs { sql.Db } {
+    let found = sql"SELECT id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json FROM users WHERE id = $user_id LIMIT 1".query_opt<UserRow>() ?? .None
+    let .Some(u) = found else { return "null" }
+    let prefs = std.json.Value.parse(u.preferences_json) ?? .Null
+    let avatar_set = j_str(prefs, "botAvatarSet")
+    if avatar_set.is_empty() { avatar_set = "organic" }
+    let labs = j_get(prefs, "labs")
+    let labs_str = if labs.is_array() { labs.encode() } else { "[\"dashboard\",\"mail\",\"calendar\",\"lists\"]" }
+    let chat_prefs = j_get(prefs, "chatPreferences")
+    let chat_prefs_str = if chat_prefs.is_object() { chat_prefs.encode() } else { "{\"streamReplies\":true,\"shortReplies\":false}" }
+    "{\"userId\":${j_quote(u.id)},\"email\":${j_quote(u.email)},\"name\":${j_quote(u.name)},\"timezone\":${j_quote(u.timezone)},\"botAvatarSet\":${j_quote(avatar_set)},\"labs\":$labs_str,\"labsAvailable\":[\"dashboard\",\"mail\",\"calendar\",\"lists\",\"pages\",\"meetings\"],\"chatPreferences\":$chat_prefs_str,\"paymentWalletProvider\":null,\"sandboxProvider\":\"local\"}"
+}
+
+pub fn handle_account_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    if path == "me" || path == "bootstrap" {
+        return .Some(rpc_ok(build_me_json(ctx.user_id)))
+    }
+    if path == "health" {
+        return .Some(rpc_ok("{\"ok\":true,\"engine\":\"blood-api\"}"))
+    }
+    if path == "releaseFreshness" {
+        return .Some(rpc_ok("{\"upToDate\":true,\"version\":\"0.1.0-blood\"}"))
+    }
+    if path == "preferences/update" {
+        let found = sql"SELECT id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json FROM users WHERE id = ${ctx.user_id} LIMIT 1".query_opt<UserRow>() ?? .None
+        if found is .Some(u) {
+            let prefs = std.json.Value.parse(u.preferences_json) ?? .Null
+            let avatar_set = j_str(prefs, "botAvatarSet")
+            if avatar_set.is_empty() { avatar_set = "organic" }
+            if j_opt_str(input, "botAvatarSet") is .Some(ns) { avatar_set = ns }
+
+            let stream_replies = j_bool(j_get(prefs, "chatPreferences"), "streamReplies", true)
+            let short_replies = j_bool(j_get(prefs, "chatPreferences"), "shortReplies", false)
+            let cp_in = j_get(input, "chatPreferences")
+            if cp_in.is_object() {
+                stream_replies = j_bool(cp_in, "streamReplies", stream_replies)
+                short_replies = j_bool(cp_in, "shortReplies", short_replies)
+            }
+
+            let labs_arr: Vec<str> = []
+            let existing_labs = j_get(prefs, "labs")
+            if existing_labs.is_array() {
+                for i in 0..existing_labs.len() {
+                    if (existing_labs.at(i) ?? .Null).as_str() is .Some(item) {
+                        labs_arr.push(item)
+                    }
+                }
+            } else {
+                labs_arr.push("dashboard")
+                labs_arr.push("mail")
+                labs_arr.push("calendar")
+                labs_arr.push("lists")
+            }
+            let lab_toggle = j_get(input, "labToggle")
+            if lab_toggle.is_object() {
+                let feat = j_str(lab_toggle, "feature")
+                let enabled = j_bool(lab_toggle, "enabled", true)
+                labs_arr.retain { x => x != feat }
+                if enabled && !feat.is_empty() { labs_arr.push(feat) }
+            }
+            let labs_q: Vec<str> = []
+            for l in labs_arr { labs_q.push(j_quote(l)) }
+            let new_prefs = "{\"botAvatarSet\":${j_quote(avatar_set)},\"labs\":${join_json_array(labs_q)},\"chatPreferences\":{\"streamReplies\":${if stream_replies { "true" } else { "false" }},\"shortReplies\":${if short_replies { "true" } else { "false" }}}}"
+            let now = now_iso()
+            let _ = try sql"UPDATE users SET preferences_json = $new_prefs, updated_at = $now WHERE id = ${ctx.user_id}".exec()
+            publish_user_notice(ctx.user_id, "preferences")
+        }
+        return .Some(rpc_ok(build_me_json(ctx.user_id)))
+    }
+    if path == "preferences/adoptTimezone" {
+        let tz = j_str(input, "timezone")
+        if !tz.is_empty() {
+            let now = now_iso()
+            let _ = try sql"UPDATE users SET timezone = $tz, updated_at = $now WHERE id = ${ctx.user_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+    if path == "onboarding/checklist" {
+        let msg_count = sql"SELECT count(*) FROM messages WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let bot_count = sql"SELECT count(*) FROM bots WHERE space_id = ${ctx.space_id} AND archived = 0".scalar<i64>() ?? 0
+        let routine_count = sql"SELECT count(*) FROM routines WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let body = "{\"eligible\":true,\"steps\":[{\"id\":\"create_bot\",\"completed\":${if bot_count > 0 { "true" } else { "false" }}},{\"id\":\"send_message\",\"completed\":${if msg_count > 0 { "true" } else { "false" }}},{\"id\":\"create_routine\",\"completed\":${if routine_count > 0 { "true" } else { "false" }}}]}"
+        return .Some(rpc_ok(body))
+    }
+    if path.starts_with("onboarding/") {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+    if path == "feedback/submit" {
+        let id = new_id("fb")
+        let desc = j_str(input, "description")
+        let now = now_iso()
+        let _ = try sql"INSERT INTO feedback_entries(id, user_id, message, created_at) VALUES($id, ${ctx.user_id}, $desc, $now)".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(id)}}"))
+    }
+    .None
+}

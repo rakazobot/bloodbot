@@ -1,0 +1,169 @@
+namespace bloodapi
+
+priv fn parse_config() -> AppConfig needs { std.sys.Env } {
+    let cfg = AppConfig {}
+
+    if std.sys.Env.var_non_empty("API_HOST") is .Some(h) { cfg.host = h }
+    if std.sys.Env.var_non_empty("PORT") is .Some(p) {
+        let parsed: Option<u64> = try std.num.parse_u64(p)
+        if parsed is .Some(v) && v > 0 && v <= 65535 {
+            cfg.port = v.to_u16()
+        }
+    }
+    if std.sys.Env.var_non_empty("BLOOD_API_MODE") is .Some(m) { cfg.mode = m }
+    if std.sys.Env.var_non_empty("DATABASE_URL") is .Some(url) {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            cfg.db_kind = "postgres"
+            cfg.db_path = url
+            cfg.mode = "server"
+        } else {
+            cfg.db_kind = "sqlite"
+            cfg.db_path = std.text.strip_prefix(url, "sqlite://") ?? url
+        }
+    }
+    if std.sys.Env.var_non_empty("BLOOD_API_DB") is .Some(p) {
+        if p == "memory" || p == ":memory:" {
+            cfg.db_kind = "memory"
+            cfg.db_path = ":memory:"
+        } else if p.starts_with("postgres://") || p.starts_with("postgresql://") {
+            cfg.db_kind = "postgres"
+            cfg.db_path = p
+        } else {
+            cfg.db_kind = "sqlite"
+            cfg.db_path = std.text.strip_prefix(p, "sqlite://") ?? p
+        }
+    }
+    if std.sys.Env.var_non_empty("OPENROUTER_API_KEY") is .Some(k) {
+        cfg.llm_api_key = k
+        cfg.llm_base_url = "https://openrouter.ai/api/v1"
+        cfg.llm_model = std.sys.Env.var_non_empty("LLM_MODEL") ?? "openai/gpt-4o-mini"
+    } else if std.sys.Env.var_non_empty("OPENAI_API_KEY") is .Some(k) {
+        cfg.llm_api_key = k
+        cfg.llm_base_url = "https://api.openai.com/v1"
+        cfg.llm_model = std.sys.Env.var_non_empty("LLM_MODEL") ?? "gpt-4o-mini"
+    }
+    if std.sys.Env.var_non_empty("LLM_BASE_URL") is .Some(u) { cfg.llm_base_url = u }
+    if std.sys.Env.var_non_empty("LLM_MODEL") is .Some(m) { cfg.llm_model = m }
+
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--demo" {
+            cfg.demo = true
+        } else if arg == "--memory" {
+            cfg.db_kind = "memory"
+            cfg.db_path = ":memory:"
+        } else if arg == "--server" {
+            cfg.mode = "server"
+            if cfg.host == "127.0.0.1" { cfg.host = "0.0.0.0" }
+        } else if arg == "--local" {
+            cfg.mode = "local"
+            cfg.host = "127.0.0.1"
+        } else if arg == "--no-register" {
+            cfg.open_registration = false
+        } else if arg == "--phone-pairing" {
+            cfg.phone_pairing = true
+        } else if arg == "--host" && i + 1 < args.len() {
+            i += 1
+            cfg.host = args[i].clone()
+        } else if arg == "--port" && i + 1 < args.len() {
+            i += 1
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            if parsed is .Some(v) && v > 0 && v <= 65535 {
+                cfg.port = v.to_u16()
+            }
+        } else if arg == "--db" && i + 1 < args.len() {
+            i += 1
+            let v = args[i]
+            if v == "memory" || v == ":memory:" {
+                cfg.db_kind = "memory"
+                cfg.db_path = ":memory:"
+            } else if v.starts_with("postgres://") || v.starts_with("postgresql://") {
+                cfg.db_kind = "postgres"
+                cfg.db_path = v.clone()
+            } else {
+                cfg.db_kind = "sqlite"
+                cfg.db_path = std.text.strip_prefix(v, "sqlite://") ?? v.clone()
+            }
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn bind_listener(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let ip: std.sys.Ipv4Addr = if host == "0.0.0.0" {
+        std.sys.Ipv4Addr.UNSPECIFIED
+    } else {
+        std.sys.Ipv4Addr.LOCALHOST
+    }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+}
+
+priv fn run_server(cfg: AppConfig) needs { sql.Db, std.sys.Host, http.Client } fails { sql.Error, std.sys.IoError, http.RouteConflict } {
+    init_schema()?
+    if cfg.demo {
+        seed_demo_data()?
+    }
+    let listener = bind_listener(cfg.host, cfg.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let mode_label = if cfg.demo { "${cfg.mode} (demo seeded)" } else { cfg.mode.clone() }
+    std.sys.Stdio.eprintln("blood-api listening on http://${cfg.host}:${cfg.port} [mode=$mode_label, db=${cfg.db_kind}:${cfg.db_path}]")
+    provide {
+        StaticConfig(cfg),
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.Ticker.None,
+        BloodApiExchange,
+    } {
+        http.serve_exchange_on(listener, http.ServeOptions {})?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { tls.Unaudited, crypto.Unaudited, http.Client.Host } {
+        let cfg = parse_config()
+        if cfg.db_kind == "memory" {
+            let res: Result<(), sql.Error> = try {
+                provide { sql.sqlite.Memory } {
+                    let _r: Option<()> = try run_server(cfg)
+                }
+            }
+            if res is .Err(e) {
+                std.sys.Stdio.eprintln("blood-api error: $e")
+                return 1u8
+            }
+            return 0u8
+        }
+        if cfg.db_kind == "postgres" {
+            let pool_res = try sql.pg.Pool.open_url(cfg.db_path)
+            match pool_res {
+                .Ok(pool) => {
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } {
+                        let _r: Option<()> = try run_server(cfg)
+                    }
+                    return 0u8
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("blood-api postgres error: $e")
+                    return 1u8
+                },
+            }
+        }
+        // Default: local file-backed SQLite via pure-Blood bsqlite!
+        let res: Result<(), sql.Error> = try {
+            provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}) } {
+                let _r: Option<()> = try run_server(cfg)
+            }
+        }
+        if res is .Err(e) {
+            std.sys.Stdio.eprintln("blood-api sqlite error: $e")
+            return 1u8
+        }
+        0u8
+    }
+}

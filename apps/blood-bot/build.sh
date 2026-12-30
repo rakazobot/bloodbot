@@ -29,6 +29,7 @@ fi
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 (cd "$root" && pnpm exec tsx "$assets" "$bundle/Resources")
 cp Info.plist "$bundle/"
+if [[ -f "$PWD/assets/AppIcon.icns" ]]; then cp "$PWD/assets/AppIcon.icns" "$bundle/Resources/AppIcon.icns"; fi
 (cd "$root" && pnpm exec tsx packages/i18n/scripts/blood-meetings.mts "$bundle/Resources")
 speech="$root/apps/desktop/native/speech"
 xcrun swiftc -O -swift-version 5 "$root/apps/blood-bot/Region.swift" "$picker" -o "$bundle/MacOS/rakazo-region"

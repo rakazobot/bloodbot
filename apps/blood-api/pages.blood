@@ -1,0 +1,505 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct PageRow {
+    pub id: str,
+    pub space_id: str,
+    pub bot_id: str,
+    pub thread_id: str,
+    pub title: str,
+    pub visibility: str,
+    pub pinned: i64,
+    pub content_json: str,
+    pub draft_json: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct PageCommentRow {
+    pub id: str,
+    pub page_id: str,
+    pub author_name: str,
+    pub body: str,
+    pub resolved: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct PageGrantRow {
+    pub id: str,
+    pub page_id: str,
+    pub grantee: str,
+    pub role: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct PageCollectionRecRow {
+    pub id: str,
+    pub collection_id: str,
+    pub space_id: str,
+    pub values_json: str,
+    pub archived: i64,
+    pub updated_at: str,
+}
+
+priv fn pg_bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn encode_page_content(
+    code: str,
+    version: i64,
+    chat_pinned: bool,
+    space_wide: bool,
+    images_json: str,
+    reader_state_json: str,
+) -> str {
+    let imgs = if images_json.is_empty() { "{}" } else { images_json }
+    let rstate = if reader_state_json.is_empty() { "{}" } else { reader_state_json }
+    "{\"code\":${j_quote(code)},\"version\":$version,\"chatPinned\":${pg_bool_json(chat_pinned)},\"spaceWide\":${pg_bool_json(space_wide)},\"images\":$imgs,\"readerState\":$rstate}"
+}
+
+priv fn page_summary_json(p: PageRow) -> str {
+    let c = std.json.Value.parse(p.content_json) ?? .Null
+    let chat_pinned = j_bool(c, "chatPinned", false)
+    let space_wide = j_bool(c, "spaceWide", p.visibility == "space")
+    "{\"id\":${j_quote(p.id)},\"title\":${j_quote(p.title)},\"pinned\":${pg_bool_json(i2b(p.pinned))},\"chatPinned\":${pg_bool_json(chat_pinned)},\"visibility\":${j_quote(p.visibility)},\"spaceWide\":${pg_bool_json(space_wide)}}"
+}
+
+priv fn page_detail_json(p: PageRow) -> str {
+    let c = std.json.Value.parse(p.content_json) ?? .Null
+    let chat_pinned = j_bool(c, "chatPinned", false)
+    let space_wide = j_bool(c, "spaceWide", p.visibility == "space")
+    let share_url = "/pages/${p.id}"
+    "{\"id\":${j_quote(p.id)},\"title\":${j_quote(p.title)},\"pinned\":${pg_bool_json(i2b(p.pinned))},\"chatPinned\":${pg_bool_json(chat_pinned)},\"visibility\":${j_quote(p.visibility)},\"spaceWide\":${pg_bool_json(space_wide)},\"shareUrl\":${j_quote(share_url)},\"sharing\":{\"editable\":true}}"
+}
+
+priv fn page_review_json(p: PageRow) -> str {
+    let c = std.json.Value.parse(p.content_json) ?? .Null
+    let ver = j_i64(c, "version", 1)
+    let code = j_str(c, "code")
+    if code.is_empty() && !p.draft_json.is_empty() {
+        code = p.draft_json.clone()
+    }
+    let images_v = j_get(c, "images")
+    let images_json = if images_v.is_object() { images_v.encode() } else { "{}" }
+    let rstate_v = j_get(c, "readerState")
+    let rstate_json = if rstate_v.is_object() { rstate_v.encode() } else { "{}" }
+    "{\"id\":${j_quote(p.id)},\"title\":${j_quote(p.title)},\"currentVersion\":$ver,\"version\":$ver,\"canRequestRevision\":true,\"owner\":true,\"code\":${j_quote(code)},\"images\":$images_json,\"readerState\":$rstate_json}"
+}
+
+pub fn handle_pages_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    // --- Pages ---
+    if path == "pages/list" {
+        let bot_id = j_str(input, "botId")
+        let thread_id = j_str(input, "threadId")
+        let rows = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<PageRow>() ?? []
+        let items: Vec<str> = []
+        for p in rows {
+            if !bot_id.is_empty() && p.bot_id != bot_id { continue }
+            if !thread_id.is_empty() && p.thread_id != thread_id { continue }
+            items.push(page_summary_json(p))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "pages/get" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        let .Some(p) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Page not found"))
+        }
+        return .Some(rpc_ok(page_detail_json(p)))
+    }
+
+    if path == "pages/pin" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        let .Some(p) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Page not found"))
+        }
+        let pinned = j_bool(input, "pinned", true)
+        let pin_i = b2i(pinned)
+
+        let c = std.json.Value.parse(p.content_json) ?? .Null
+        let code = j_str(c, "code")
+        let ver = j_i64(c, "version", 1)
+        let chat_pinned = j_bool(c, "chatPinned", false)
+        if !j_get(input, "chatPinned").is_null() {
+            chat_pinned = j_bool(input, "chatPinned", chat_pinned)
+        }
+        let space_wide = j_bool(c, "spaceWide", p.visibility == "space")
+        let images_json = if j_get(c, "images").is_object() { j_get(c, "images").encode() } else { "{}" }
+        let rstate_json = if j_get(c, "readerState").is_object() { j_get(c, "readerState").encode() } else { "{}" }
+        let new_content = encode_page_content(code, ver, chat_pinned, space_wide, images_json, rstate_json)
+
+        let _ = try sql"UPDATE pages SET pinned = $pin_i, content_json = $new_content, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_page_tick(pid)
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(pid)},\"pinned\":${pg_bool_json(pinned)},\"chatPinned\":${pg_bool_json(chat_pinned)}}"))
+    }
+
+    if path == "pages/rename" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = "Untitled page" }
+        let _ = try sql"UPDATE pages SET title = $title, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_page_tick(pid)
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(pid)},\"title\":${j_quote(title)}}"))
+    }
+
+    if path == "pages/remove" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let _ = try sql"DELETE FROM page_comments WHERE page_id = $pid".exec()
+        let _ = try sql"DELETE FROM page_grants WHERE page_id = $pid".exec()
+        let _ = try sql"DELETE FROM pages WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "pages/setVisibility" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        let .Some(p) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Page not found"))
+        }
+        let visibility = j_str(input, "visibility")
+        if visibility.is_empty() { visibility = p.visibility }
+
+        let c = std.json.Value.parse(p.content_json) ?? .Null
+        let code = j_str(c, "code")
+        let ver = j_i64(c, "version", 1)
+        let chat_pinned = j_bool(c, "chatPinned", false)
+        let space_wide = if !j_get(input, "spaceWide").is_null() {
+            j_bool(input, "spaceWide", visibility == "space")
+        } else {
+            visibility == "space"
+        }
+        let images_json = if j_get(c, "images").is_object() { j_get(c, "images").encode() } else { "{}" }
+        let rstate_json = if j_get(c, "readerState").is_object() { j_get(c, "readerState").encode() } else { "{}" }
+        let new_content = encode_page_content(code, ver, chat_pinned, space_wide, images_json, rstate_json)
+
+        let _ = try sql"UPDATE pages SET visibility = $visibility, content_json = $new_content, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_page_tick(pid)
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(pid)},\"visibility\":${j_quote(visibility)},\"spaceWide\":${pg_bool_json(space_wide)}}"))
+    }
+
+    if path == "pages/chatPins" {
+        let thread_id = j_str(input, "threadId")
+        let bot_id = j_str(input, "botId")
+        let rows = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<PageRow>() ?? []
+        let items: Vec<str> = []
+        for p in rows {
+            if !thread_id.is_empty() && !p.thread_id.is_empty() && p.thread_id != thread_id { continue }
+            if !bot_id.is_empty() && !p.bot_id.is_empty() && p.bot_id != bot_id { continue }
+            let c = std.json.Value.parse(p.content_json) ?? .Null
+            let chat_pinned = j_bool(c, "chatPinned", false)
+            if p.pinned == 0 && !chat_pinned { continue }
+            items.push(page_summary_json(p))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "pages/ask" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let prompt = j_str(input, "prompt")
+        if prompt.is_empty() { prompt = j_str(input, "question") }
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)},\"answer\":${j_quote(prompt)}}"))
+    }
+
+    if path == "pages/routineAction" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)}}"))
+    }
+
+    if path == "pages/readCollection" {
+        let cid = j_str(input, "collectionId")
+        let rows = sql"SELECT id, collection_id, space_id, values_json, archived, updated_at FROM collection_records WHERE collection_id = $cid AND space_id = ${ctx.space_id} AND archived = 0 ORDER BY created_at DESC".query_as<PageCollectionRecRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let vals = if r.values_json.is_empty() { "{}" } else { r.values_json }
+            items.push("{\"id\":${j_quote(r.id)},\"collectionId\":${j_quote(r.collection_id)},\"spaceId\":${j_quote(r.space_id)},\"archivedAt\":null,\"values\":$vals}")
+        }
+        return .Some(rpc_ok("{\"collectionId\":${j_quote(cid)},\"records\":${join_json_array(items)}}"))
+    }
+
+    if path == "pages/writeCollection" {
+        let cid = j_str(input, "collectionId")
+        let rid = j_str(input, "recordId")
+        if rid.is_empty() { rid = j_str(input, "id") }
+        let values_v = j_get(input, "values")
+        let values_json = if values_v.is_object() { values_v.encode() } else { "{}" }
+
+        let existing: Option<str> = if !rid.is_empty() {
+            sql"SELECT id FROM collection_records WHERE id = $rid AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+        } else {
+            .None
+        }
+
+        if existing is .Some(_) {
+            let _ = try sql"UPDATE collection_records SET values_json = $values_json, updated_at = $now WHERE id = $rid AND space_id = ${ctx.space_id}".exec()
+        } else {
+            if rid.is_empty() { rid = new_id("rec") }
+            let _ = try sql"INSERT INTO collection_records(id, collection_id, space_id, values_json, archived, created_at, updated_at) VALUES($rid, $cid, ${ctx.space_id}, $values_json, 0, $now, $now)".exec()
+        }
+        publish_user_notice(ctx.user_id, "collections")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(rid)},\"collectionId\":${j_quote(cid)},\"values\":$values_json}"))
+    }
+
+    if path == "pages/readSource" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)},\"items\":[]}"))
+    }
+
+    if path == "pages/followSource" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)},\"following\":true}"))
+    }
+
+    // --- Page Reviews ---
+    if path == "pageReviews/list" {
+        let rows = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<PageRow>() ?? []
+        let items: Vec<str> = []
+        for p in rows {
+            items.push("{\"id\":${j_quote(p.id)},\"title\":${j_quote(p.title)}}")
+        }
+        return .Some(rpc_ok("{\"items\":${join_json_array(items)},\"nextCursor\":null}"))
+    }
+
+    if path == "pageReviews/get" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        let .Some(p) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Page not found"))
+        }
+        return .Some(rpc_ok(page_review_json(p)))
+    }
+
+    if path == "pageReviews/draft" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let title = j_str(input, "title").trim()
+        let code = j_str(input, "code")
+        let bot_id = j_str(input, "botId")
+        let thread_id = j_str(input, "threadId")
+
+        let existing: Option<PageRow> = if !pid.is_empty() {
+            sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        } else {
+            .None
+        }
+
+        if existing is .Some(p) {
+            let next_title = if title.is_empty() { p.title } else { title }
+            let _ = try sql"UPDATE pages SET title = $next_title, draft_json = $code, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+            publish_page_tick(pid)
+            return .Some(rpc_ok("{\"id\":${j_quote(pid)},\"title\":${j_quote(next_title)},\"code\":${j_quote(code)}}"))
+        }
+
+        if pid.is_empty() { pid = new_id("page") }
+        if title.is_empty() { title = "Untitled page" }
+        let content_json = encode_page_content(code, 1, false, false, "{}", "{}")
+        let _ = try sql"INSERT INTO pages(id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at) VALUES($pid, ${ctx.space_id}, $bot_id, $thread_id, $title, 'private', 0, $content_json, $code, $now, $now)".exec()
+        publish_page_tick(pid)
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"id\":${j_quote(pid)},\"title\":${j_quote(title)},\"version\":1,\"code\":${j_quote(code)}}"))
+    }
+
+    if path == "pageReviews/publish" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        let .Some(p) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Page not found"))
+        }
+        let c = std.json.Value.parse(p.content_json) ?? .Null
+        let ver = j_i64(c, "version", 1) + 1
+        let code = j_str(input, "code")
+        if code.is_empty() { code = p.draft_json }
+        if code.is_empty() { code = j_str(c, "code") }
+        let chat_pinned = j_bool(c, "chatPinned", false)
+        let space_wide = j_bool(c, "spaceWide", p.visibility == "space")
+        let images_json = if j_get(c, "images").is_object() { j_get(c, "images").encode() } else { "{}" }
+        let rstate_json = if j_get(c, "readerState").is_object() { j_get(c, "readerState").encode() } else { "{}" }
+        let new_content = encode_page_content(code, ver, chat_pinned, space_wide, images_json, rstate_json)
+
+        let _ = try sql"UPDATE pages SET content_json = $new_content, draft_json = '', updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_page_tick(pid)
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(pid)},\"version\":$ver}"))
+    }
+
+    if path == "pageReviews/comment" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let body = j_str(input, "body")
+        if body.is_empty() { body = j_str(input, "text") }
+        let cid = new_id("pcmt")
+        let _ = try sql"INSERT INTO page_comments(id, page_id, author_name, body, resolved, created_at) VALUES($cid, $pid, ${ctx.name}, $body, 0, $now)".exec()
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"id\":${j_quote(cid)},\"pageId\":${j_quote(pid)},\"authorName\":${j_quote(ctx.name)},\"body\":${j_quote(body)},\"resolved\":false,\"createdAt\":${j_quote(now)}}"))
+    }
+
+    if path == "pageReviews/comments" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let rows = sql"SELECT id, page_id, author_name, body, resolved, created_at FROM page_comments WHERE page_id = $pid ORDER BY created_at ASC".query_as<PageCommentRow>() ?? []
+        let items: Vec<str> = []
+        for cm in rows {
+            items.push("{\"id\":${j_quote(cm.id)},\"pageId\":${j_quote(cm.page_id)},\"authorName\":${j_quote(cm.author_name)},\"body\":${j_quote(cm.body)},\"resolved\":${pg_bool_json(i2b(cm.resolved))},\"createdAt\":${j_quote(cm.created_at)}}")
+        }
+        return .Some(rpc_ok("{\"items\":${join_json_array(items)},\"nextCursor\":null}"))
+    }
+
+    if path == "pageReviews/resolve" {
+        let cid = j_str(input, "commentId")
+        if cid.is_empty() { cid = j_str(input, "id") }
+        let resolved = j_bool(input, "resolved", true)
+        let res_i = b2i(resolved)
+        let _ = try sql"UPDATE page_comments SET resolved = $res_i WHERE id = $cid".exec()
+        let pid = j_str(input, "pageId")
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(cid)},\"resolved\":${pg_bool_json(resolved)}}"))
+    }
+
+    if path == "pageReviews/askRevision" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let note = j_str(input, "note")
+        if note.is_empty() { note = j_str(input, "message") }
+        if !note.is_empty() && !pid.is_empty() {
+            let cid = new_id("pcmt")
+            let _ = try sql"INSERT INTO page_comments(id, page_id, author_name, body, resolved, created_at) VALUES($cid, $pid, ${ctx.name}, $note, 0, $now)".exec()
+        }
+        if !pid.is_empty() { publish_page_tick(pid) }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)}}"))
+    }
+
+    if path == "pageReviews/grant" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let grantee = j_str(input, "grantee")
+        if grantee.is_empty() { grantee = j_str(input, "email") }
+        let role = j_str(input, "role")
+        if role.is_empty() { role = "viewer" }
+        let gid = new_id("pgrt")
+        let _ = try sql"INSERT INTO page_grants(id, page_id, grantee, role, created_at) VALUES($gid, $pid, $grantee, $role, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(gid)},\"pageId\":${j_quote(pid)},\"grantee\":${j_quote(grantee)},\"role\":${j_quote(role)},\"createdAt\":${j_quote(now)}}"))
+    }
+
+    if path == "pageReviews/grants" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let rows = sql"SELECT id, page_id, grantee, role, created_at FROM page_grants WHERE page_id = $pid ORDER BY created_at DESC".query_as<PageGrantRow>() ?? []
+        let items: Vec<str> = []
+        for g in rows {
+            items.push("{\"id\":${j_quote(g.id)},\"pageId\":${j_quote(g.page_id)},\"grantee\":${j_quote(g.grantee)},\"role\":${j_quote(g.role)},\"createdAt\":${j_quote(g.created_at)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "pageReviews/revoke" {
+        let gid = j_str(input, "grantId")
+        if gid.is_empty() { gid = j_str(input, "id") }
+        if !gid.is_empty() {
+            let _ = try sql"DELETE FROM page_grants WHERE id = $gid".exec()
+        } else {
+            let pid = j_str(input, "pageId")
+            let grantee = j_str(input, "grantee")
+            if !pid.is_empty() && !grantee.is_empty() {
+                let _ = try sql"DELETE FROM page_grants WHERE page_id = $pid AND grantee = $grantee".exec()
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "pageReviews/image" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let key = j_str(input, "key")
+        if key.is_empty() { key = j_str(input, "name") }
+        let url = j_str(input, "url")
+        if url.is_empty() { url = j_str(input, "data") }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)},\"key\":${j_quote(key)},\"url\":${j_quote(url)}}"))
+    }
+
+    if path == "pageReviews/saveState" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "reviewId") }
+        let state_v = j_get(input, "state")
+        if state_v.is_null() { state_v = j_get(input, "readerState") }
+        let rstate_json = if state_v.is_object() { state_v.encode() } else { "{}" }
+
+        let found = sql"SELECT id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".query_opt<PageRow>() ?? .None
+        if found is .Some(p) {
+            let c = std.json.Value.parse(p.content_json) ?? .Null
+            let code = j_str(c, "code")
+            let ver = j_i64(c, "version", 1)
+            let chat_pinned = j_bool(c, "chatPinned", false)
+            let space_wide = j_bool(c, "spaceWide", p.visibility == "space")
+            let images_json = if j_get(c, "images").is_object() { j_get(c, "images").encode() } else { "{}" }
+            let new_content = encode_page_content(code, ver, chat_pinned, space_wide, images_json, rstate_json)
+            let _ = try sql"UPDATE pages SET content_json = $new_content, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"pageId\":${j_quote(pid)},\"readerState\":$rstate_json}"))
+    }
+
+    // --- Page Apps ---
+    if path == "pageApps/install" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let title = j_str(input, "title").trim()
+        let code = j_str(input, "code")
+
+        let existing: Option<str> = if !pid.is_empty() {
+            sql"SELECT id FROM pages WHERE id = $pid AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+        } else {
+            .None
+        }
+
+        if existing is .Some(_) {
+            let _ = try sql"UPDATE pages SET pinned = 1, updated_at = $now WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        } else {
+            if pid.is_empty() { pid = new_id("page") }
+            if title.is_empty() { title = "Installed App" }
+            let content_json = encode_page_content(code, 1, false, true, "{}", "{}")
+            let _ = try sql"INSERT INTO pages(id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at) VALUES($pid, ${ctx.space_id}, '', '', $title, 'space', 1, $content_json, '', $now, $now)".exec()
+        }
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(pid)}}"))
+    }
+
+    if path == "pageApps/remove" {
+        let pid = j_str(input, "pageId")
+        if pid.is_empty() { pid = j_str(input, "id") }
+        let _ = try sql"DELETE FROM page_comments WHERE page_id = $pid".exec()
+        let _ = try sql"DELETE FROM page_grants WHERE page_id = $pid".exec()
+        let _ = try sql"DELETE FROM pages WHERE id = $pid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    .None
+}

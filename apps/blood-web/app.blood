@@ -1,0 +1,864 @@
+namespace bloodweb
+
+pub struct Msg {
+    pub key: str,
+    pub value: str = "",
+}
+
+pub struct Model {
+    pub db_handle: u64 = 0u64,
+    pub signed_in: bool = false,
+    pub dark: bool = true,
+    pub tab: str = "chat",
+    pub active_bot: str = "scout",
+    pub active_bot_name: str = "Scout",
+    pub active_bot_title: str = "Research & Ops",
+    pub draft: str = "",
+    pub creating: bool = false,
+    pub new_bot_name: str = "",
+    pub new_bot_space: str = "personal",
+    pub new_bot_color: str = "red",
+    pub new_task: str = "",
+    pub new_vault_name: str = "",
+    pub new_vault_val: str = "",
+    pub revealed_vault: i64 = -1,
+    pub bot_seq: u64 = 10,
+    pub spaces: Vec<SpaceItem> = [],
+    pub bots: Vec<BotItem> = [],
+    pub messages: Vec<ChatMsg> = [],
+    pub records: Vec<ListRecord> = [],
+    pub vault: Vec<VaultItem> = [],
+    pub routines: Vec<RoutineItem> = [],
+}
+
+pub fn refresh_all(mut m: Model) {
+    let .Some(db) = std.hot.try_box_take<bsqlite.Database>(m.db_handle) else { return }
+    m.spaces = db_list_spaces(mut db)
+    m.bots = db_list_bots(mut db)
+    m.messages = db_list_messages(mut db, m.active_bot)
+    m.records = db_list_records(mut db)
+    m.vault = db_list_vault(mut db)
+    m.routines = db_list_routines(mut db)
+    for b in m.bots {
+        if b.id == m.active_bot {
+            m.active_bot_name = b.name.clone()
+            m.active_bot_title = b.title.clone()
+        }
+    }
+    std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+}
+
+pub fn init_model() -> Model {
+    let m = Model {}
+    if (try open_seeded_db()) is .Ok(db) {
+        match std.hot.try_box_new<bsqlite.Database>(move db) {
+            .Ok(h) => {
+                m.db_handle = h
+                refresh_all(mut m)
+            },
+            .Err(db2) => {
+                provide { std.sys.Fs.Empty } {
+                    bsqlite.Database.close(move db2)
+                }
+            },
+        }
+    }
+    move m
+}
+
+pub fn close_model_db(db_handle: u64) {
+    if db_handle == 0u64 { return }
+    if std.hot.try_box_into_inner<bsqlite.Database>(db_handle) is .Some(db) {
+        provide { std.sys.Fs.Empty } {
+            bsqlite.Database.close(move db)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Theme {
+    dark: bool,
+    bg: ui.Color,
+    sidebar: ui.Color,
+    raised: ui.Color,
+    active: ui.Color,
+    user: ui.Color,
+    input_bg: ui.Color,
+    ink: ui.Color,
+    muted: ui.Color,
+    line: ui.Color,
+    red: ui.Color,
+}
+
+priv fn theme(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            dark: true,
+            bg: ui.Color.srgb(16, 16, 18, 1.0),
+            sidebar: ui.Color.srgb(24, 24, 27, 1.0),
+            raised: ui.Color.srgb(35, 35, 39, 1.0),
+            active: ui.Color.srgb(46, 46, 52, 1.0),
+            user: ui.Color.srgb(58, 58, 66, 1.0),
+            input_bg: ui.Color.srgb(30, 30, 35, 1.0),
+            ink: ui.Color.srgb(245, 245, 247, 1.0),
+            muted: ui.Color.srgb(156, 156, 166, 1.0),
+            line: ui.Color.srgb(48, 48, 54, 1.0),
+            red: ui.Color.srgb(220, 38, 38, 1.0),
+        }
+    } else {
+        Theme {
+            dark: false,
+            bg: ui.Color.srgb(255, 255, 255, 1.0),
+            sidebar: ui.Color.srgb(245, 245, 247, 1.0),
+            raised: ui.Color.srgb(240, 240, 243, 1.0),
+            active: ui.Color.srgb(229, 229, 234, 1.0),
+            user: ui.Color.srgb(228, 228, 233, 1.0),
+            input_bg: ui.Color.srgb(242, 242, 245, 1.0),
+            ink: ui.Color.srgb(23, 23, 26, 1.0),
+            muted: ui.Color.srgb(111, 111, 120, 1.0),
+            line: ui.Color.srgb(228, 228, 233, 1.0),
+            red: ui.Color.srgb(220, 38, 38, 1.0),
+        }
+    }
+}
+
+priv fn bot_color(name: str) -> ui.Color {
+    match name {
+        "blue" => ui.Color.srgb(59, 130, 246, 1.0),
+        "violet" => ui.Color.srgb(139, 92, 246, 1.0),
+        "red" => ui.Color.srgb(220, 38, 38, 1.0),
+        "cyan" => ui.Color.srgb(6, 182, 212, 1.0),
+        "orange" => ui.Color.srgb(249, 115, 22, 1.0),
+        "green" => ui.Color.srgb(34, 197, 94, 1.0),
+        _ => ui.Color.srgb(148, 163, 184, 1.0),
+    }
+}
+
+priv fn fill(mut v: ui.View<Msg>, c: ui.Color, r: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(c), radius: r })
+}
+
+priv fn txt(mut v: ui.View<Msg>, key: str, s: str, pt: f32, face: u8, c: ui.Color) {
+    let font = ui.Font.sized(pt, face)
+    let w = v.measure_text(s, font) * 1.16 + 8.0
+    v.text_box(key, s, .Fixed(w), .Hug, v.style(ui.Style { font, color: .Some(c) }))
+}
+
+priv fn draw_logo(mut v: ui.View<Msg>, size: f32) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0),
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
+        radius: size * 0.22,
+        pad: ui.Insets.zero(),
+    })
+    v.button_box("logo", "Blood Bot logo", .Fixed(size), .Fixed(size), st, Msg { key: "noop" })
+}
+
+priv fn pill_btn(mut v: ui.View<Msg>, t: Theme, key: str, label: str, primary: bool, min_w: f32 = 0.0) {
+    let bg = if primary { t.red } else { t.raised }
+    let fg = if primary { ui.Color.srgb(255, 255, 255, 1.0) } else { t.ink }
+    let font = ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+    let calc_w = v.measure_text(label, font) * 1.2 + 28.0
+    let w = if calc_w < min_w { min_w } else { calc_w }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if primary { ui.Color.srgb(185, 28, 28, 1.0) } else { t.active }),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        border: if primary { .None } else { .Some(t.line) },
+        border_w: if primary { 0.0 } else { 1.0 },
+    })
+    let row = v.open_row(key, ui.Box { w: .Fixed(w), align: .Center, justify: .Center, style: st })
+    v.on_click(Msg { key: key.clone(), value: label.clone() })
+    v.text_box("lbl", label, .Fill, .Hug, v.style(ui.Style { font, color: .Some(fg), text_align: .Some(.Center) }))
+    v.end(move row)
+}
+
+priv fn icon_btn(mut v: ui.View<Msg>, t: Theme, key: str, label: str, symbol: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.raised),
+        hover_bg: .Some(t.active),
+        radius: 10.0,
+        border: .Some(t.line),
+        border_w: 1.0,
+    })
+    let row = v.open_row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st })
+    v.on_click(Msg { key: key.clone(), value: label.clone() })
+    v.text_box("sym", symbol, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
+    v.end(move row)
+}
+
+priv fn field_style(mut v: ui.View<Msg>, t: Theme, pt: f32, face: u8, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(pt, face),
+        bg: .Some(t.input_bg),
+        color: .Some(t.ink),
+        radius,
+        border: .Some(t.line),
+        border_w: 1.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+}
+
+priv fn strip_md_inline(s: str) -> str {
+    s.replace("**", "").replace("`", "").replace("*", "")
+}
+
+priv fn wrap_text(text: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let words = text.split(" ")
+    let cur = ""
+    for w in words {
+        if cur.is_empty() {
+            cur = w.clone()
+        } else if cur.len() + 1 + w.len() <= max_chars {
+            cur.push(" ")
+            cur.push(w)
+        } else {
+            out.push(cur)
+            cur = w.clone()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    move out
+}
+
+priv fn draw_wrapped_text(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, c: ui.Color, max_chars: u64) {
+    let lines = wrap_text(text, max_chars)
+    let col = v.open_col(key, ui.Box { gap: 2.0 })
+    let st = v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(c), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
+    for li in 0..lines.len() {
+        let tf = ui.TextField { read_only: true, value: lines[li].clone() }
+        v.text_field(
+            "l$li",
+            "",
+            tf,
+            ui.FieldSpec { h: .Fixed(pt + 6.0), style: st },
+            |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } },
+        )
+    }
+    v.end(move col)
+}
+
+priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str) {
+    let lines = body.split("\n")
+    let in_code = false
+    let code_lang = ""
+    let code_buf: Vec<str> = []
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            if !in_code {
+                in_code = true
+                code_lang = trimmed[3..trimmed.len()].trim()
+                code_buf.clear()
+            } else {
+                in_code = false
+                let card = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 5.0) })
+                let box = v.open_col("code", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(t.bg), radius: 10.0, border: .Some(t.line), border_w: 1.0, clip_children: true }),
+                })
+                let hdr = v.open_row("hdr", ui.Box { pad: ui.Insets.xy(12.0, 6.0), style: fill(mut v, t.active, 0.0) })
+                txt(mut v, "lang", if code_lang.is_empty() { "code" } else { code_lang.clone() }, 11.5, ui.FACE_SEMIBOLD, t.muted)
+                v.end(move hdr)
+                let cb = v.open_col("cb", ui.Box { pad: ui.Insets.xy(12.0, 10.0), gap: 2.0 })
+                let cst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.ink), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
+                for ci in 0..code_buf.len() {
+                    let tf = ui.TextField { read_only: true, value: code_buf[ci].clone() }
+                    v.text_field(
+                        "c$ci",
+                        "code-line",
+                        tf,
+                        ui.FieldSpec { h: .Fixed(18.0), style: cst },
+                        |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } },
+                    )
+                }
+                v.end(move cb)
+                v.end(move box)
+                v.end(move card)
+                code_buf.clear()
+            }
+            continue
+        }
+        if in_code {
+            code_buf.push(line.clone())
+            continue
+        }
+        if trimmed.is_empty() {
+            v.rect("sp$i", ui.Box { h: .Fixed(6.0) })
+            continue
+        }
+        if trimmed.starts_with("|") && trimmed.contains("|") {
+            let cleaned = trimmed.replace("|", "").replace("-", "").replace(":", "").trim()
+            if cleaned.is_empty() { continue }
+            let raw_cells = trimmed.split("|")
+            let cells: Vec<str> = []
+            for rc in raw_cells {
+                let ct = rc.trim()
+                if !ct.is_empty() { cells.push(strip_md_inline(ct)) }
+            }
+            let trow = v.open_row_ix(i, ui.Box {
+                gap: 8.0,
+                pad: ui.Insets.xy(10.0, 7.0),
+                style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0 }),
+            })
+            for ci in 0..cells.len() {
+                let cbox = v.open_col_ix(ci, ui.Box { w: .Fill })
+                let tface = if i == 2 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                let cst = v.style(ui.Style { font: ui.Font.sized(12.5, tface), color: .Some(t.ink), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
+                let tf = ui.TextField { read_only: true, value: cells[ci].clone() }
+                v.text_field("cell", "", tf, ui.FieldSpec { h: .Fixed(18.0), style: cst }, |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } })
+                v.end(move cbox)
+            }
+            v.end(move trow)
+            continue
+        }
+        if trimmed.starts_with("- ") {
+            let lrow = v.open_row_ix(i, ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 2.0) })
+            txt(mut v, "bul", "•", 14.0, ui.FACE_BOLD, t.red)
+            draw_wrapped_text(mut v, "li", strip_md_inline(trimmed[2..trimmed.len()].clone()), 14.0, ui.FACE_REGULAR, t.ink, 62u64)
+            v.end(move lrow)
+            continue
+        }
+        let face = if trimmed.starts_with("**") && trimmed.ends_with("**") { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        draw_wrapped_text(mut v, "p$i", strip_md_inline(line), 14.0, face, t.ink, 66u64)
+    }
+}
+
+priv fn draw_login(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let root = v.open_col("login", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 18.0, style: fill(mut v, t.bg, 0.0) })
+    draw_logo(mut v, 76.0)
+    v.text_box("title", "Blood Bot", .Fixed(220.0), .Hug, v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
+    let btns = v.open_row("actions", ui.Box { w: .Hug, gap: 12.0, pad: ui.Insets.xy(0.0, 6.0) })
+    pill_btn(mut v, t, "signin", "Launch Demo", true, 160.0)
+    pill_btn(mut v, t, "theme", if m.dark { "Light Mode" } else { "Dark Mode" }, false, 120.0)
+    v.end(move btns)
+    v.end(move root)
+}
+
+priv fn draw_rail(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let rail = v.open_col("app-rail", ui.Box {
+        w: .Fixed(56.0),
+        h: .Fill,
+        align: .Center,
+        gap: 8.0,
+        pad: ui.Insets.xy(0.0, 12.0),
+        style: v.style(ui.Style { bg: .Some(t.sidebar), border: .Some(t.line), border_w: 1.0 }),
+    })
+
+    // Top Red Rakazo logo
+    draw_logo(mut v, 32.0)
+    v.rect("div", ui.Box { w: .Fixed(28.0), h: .Fixed(1.0), style: fill(mut v, t.line, 0.0) })
+
+    // Vertical workspace sections (matching Rakazo AppRail)
+    for pair in [("chat", "Chat"), ("lists", "Lists"), ("vault", "Vault"), ("routines", "Routines")] {
+        let active = m.tab == pair.0
+        let aria = if active { "Rail: ${pair.1} (active)" } else { "Rail: ${pair.1}" }
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0),
+            bg: .Some(if active { t.red } else { ui.Color.srgb(0, 0, 0, 0.0) }),
+            hover_bg: .Some(if active { t.red } else { t.active }),
+            radius: 10.0,
+            pad: ui.Insets.zero(),
+        })
+        v.button_box("rail:${pair.0}", aria, .Fixed(38.0), .Fixed(38.0), st, Msg { key: "tab:${pair.0}" })
+    }
+
+    v.space()
+
+    // Bottom theme toggle icon
+    let theme_lbl = if m.dark { "Rail: Light Mode" } else { "Rail: Dark Mode" }
+    let tst = v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0),
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
+        hover_bg: .Some(t.active),
+        radius: 10.0,
+        pad: ui.Insets.zero(),
+    })
+    v.button_box("rail-theme", theme_lbl, .Fixed(38.0), .Fixed(38.0), tst, Msg { key: "theme" })
+
+    v.end(move rail)
+}
+
+priv fn draw_sidebar(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let sb = v.open_col("sidebar", ui.Box {
+        w: .Fixed(272.0),
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.xy(14.0, 14.0),
+        style: v.style(ui.Style { bg: .Some(t.sidebar), border: .Some(t.line), border_w: 1.0 }),
+    })
+
+    // Sidebar header (clean, matching Rakazo)
+    let top = v.open_row("brand", ui.Box { align: .Center, gap: 8.0 })
+    txt(mut v, "name", "Blood Bot", 15.5, ui.FACE_BOLD, t.ink)
+    v.space()
+    icon_btn(mut v, t, "open-new-bot", "New bot", "+")
+    v.end(move top)
+
+    // Spaces & Bots list
+    let list = v.open_scroll("bots", ui.Box { h: .Fill, gap: 6.0 })
+    for si in 0..m.spaces.len() {
+        let sp = m.spaces[si]
+        txt(mut v, "sp$si", sp.name, 11.5, ui.FACE_SEMIBOLD, t.muted)
+        for bi in 0..m.bots.len() {
+            let b = m.bots[bi]
+            if b.space_id != sp.id { continue }
+            let sel = m.tab == "chat" && m.active_bot == b.id
+            let st = v.style(ui.Style {
+                bg: .Some(if sel { t.active } else { ui.Color.srgb(0, 0, 0, 0.0) }),
+                hover_bg: .Some(t.raised),
+                radius: 12.0,
+                pad: ui.Insets.xy(8.0, 8.0),
+            })
+            let row = v.open_row("bot:${b.id}", ui.Box { align: .Center, gap: 10.0, style: st })
+            v.on_click(Msg { key: "bot:${b.id}" })
+            v.rect("av", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: fill(mut v, bot_color(b.color), 15.0) })
+            let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
+            v.text_box("n", b.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
+            let clean_prev = strip_md_inline(b.preview)
+            let prev = if clean_prev.len() > 26 { "${clean_prev[0..26]}…" } else if clean_prev.is_empty() { b.title.clone() } else { clean_prev }
+            v.text_box("p", prev, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            v.end(move info)
+            v.end(move row)
+        }
+    }
+    v.end(move list)
+    v.end(move sb)
+}
+
+priv fn draw_new_bot_dialog(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let shade = v.open_col("shade", ui.Box {
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.65)) }),
+    })
+    v.key(.Escape, ui.Mods {}, Msg { key: "close-new-bot" })
+    v.on_click(Msg { key: "close-new-bot" })
+
+    let dlg = v.open_col("dialog", ui.Box {
+        w: .Fixed(420.0),
+        gap: 16.0,
+        pad: ui.Insets.xy(24.0, 22.0),
+        style: v.style(ui.Style { bg: .Some(t.bg), radius: 16.0, border: .Some(t.line), border_w: 1.0, shadow_blur: 20.0, shadow_alpha: 0.25, shadow_dy: 6.0 }),
+    })
+    v.describe_dialog()
+    v.on_click(Msg { key: "noop" })
+
+    let hdr = v.open_row("hdr", ui.Box { justify: .Center })
+    txt(mut v, "t", "New bot", 16.5, ui.FACE_BOLD, t.ink)
+    v.end(move hdr)
+
+    let prev = v.open_row("prev", ui.Box { justify: .Center })
+    v.rect("av", ui.Box { w: .Fixed(68.0), h: .Fixed(68.0), style: fill(mut v, bot_color(m.new_bot_color), 34.0) })
+    v.end(move prev)
+
+    v.field(
+        "new-bot-input",
+        "Name your Bot",
+        m.new_bot_name,
+        ui.FieldSpec { h: .Fixed(40.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 10.0) },
+        |move x: str| -> Msg { Msg { key: "new-bot-input", value: move x } },
+    )
+    v.on_key(.Enter, ui.Mods {}, Msg { key: "create-bot" })
+
+    // Space picker
+    let sp_col = v.open_col("space", ui.Box { gap: 6.0 })
+    txt(mut v, "lbl", "Space", 12.5, ui.FACE_SEMIBOLD, t.muted)
+    let sp_row = v.open_row("opts", ui.Box { gap: 8.0 })
+    for i in 0..m.spaces.len() {
+        let sp = m.spaces[i]
+        let sel = m.new_bot_space == sp.id
+        let st = v.style(ui.Style {
+            bg: .Some(if sel { t.active } else { t.raised }),
+            hover_bg: .Some(t.active),
+            radius: 10.0,
+            pad: ui.Insets.xy(12.0, 8.0),
+            border: .Some(if sel { t.ink } else { t.line }),
+            border_w: 1.0,
+        })
+        let chip = v.open_row("sp:${sp.id}", ui.Box { w: .Fill, align: .Center, justify: .Center, style: st })
+        v.on_click(Msg { key: "new-bot-space:${sp.id}" })
+        v.text_box("l", sp.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
+        v.end(move chip)
+    }
+    v.end(move sp_row)
+    v.end(move sp_col)
+
+    // Color swatches
+    let col_sec = v.open_col("color", ui.Box { gap: 6.0 })
+    txt(mut v, "lbl", "Color", 12.5, ui.FACE_SEMIBOLD, t.muted)
+    let swatches = v.open_row("swatches", ui.Box { gap: 10.0, align: .Center })
+    for cname in ["red", "blue", "violet", "cyan", "orange", "green"] {
+        let sel = m.new_bot_color == cname
+        let wrap = v.open_row("c:$cname", ui.Box {
+            w: .Fixed(36.0),
+            h: .Fixed(36.0),
+            align: .Center,
+            justify: .Center,
+            style: v.style(ui.Style { radius: 18.0, border: if sel { .Some(t.ink) } else { .None }, border_w: if sel { 2.0 } else { 0.0 } }),
+        })
+        v.on_click(Msg { key: "new-bot-color:$cname" })
+        v.rect("dot", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: fill(mut v, bot_color(cname), 13.0) })
+        v.end(move wrap)
+    }
+    v.end(move swatches)
+    v.end(move col_sec)
+
+    // Footer actions
+    let foot = v.open_row("foot", ui.Box { gap: 10.0, justify: .End, pad: ui.Insets.xy(0.0, 4.0) })
+    pill_btn(mut v, t, "close-new-bot", "Cancel", false, 88.0)
+    pill_btn(mut v, t, "create-bot", "Create", true, 96.0)
+    v.end(move foot)
+
+    v.end(move dlg)
+    v.end(move shade)
+}
+
+priv fn draw_chat(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let main = v.open_col("chat", ui.Box { w: .Fill, h: .Fill, style: fill(mut v, t.bg, 0.0) })
+
+    // Header
+    let hdr = v.open_row("hdr", ui.Box {
+        align: .Center,
+        gap: 10.0,
+        pad: ui.Insets.xy(20.0, 14.0),
+        style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0 }),
+    })
+    txt(mut v, "title", m.active_bot_name, 16.0, ui.FACE_BOLD, t.ink)
+    txt(mut v, "sub", m.active_bot_title, 13.0, ui.FACE_REGULAR, t.muted)
+    v.end(move hdr)
+
+    // Messages
+    let scroll = v.open_scroll("msgs", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) })
+    for i in 0..m.messages.len() {
+        let msg = m.messages[i]
+        let is_user = msg.role == "user"
+        let r = v.open_row_ix(i, ui.Box { justify: if is_user { .End } else { .Start } })
+        let bub = v.open_col("b", ui.Box {
+            w: .Fixed(if is_user { 440.0 } else { 660.0 }),
+            gap: 5.0,
+            pad: ui.Insets.xy(16.0, 12.0),
+            style: fill(mut v, if is_user { t.user } else { t.raised }, 16.0),
+        })
+        if is_user {
+            draw_wrapped_text(mut v, "u", msg.text, 14.0, ui.FACE_REGULAR, t.ink, 46u64)
+        } else {
+            draw_md_body(mut v, t, msg.text)
+        }
+        v.end(move bub)
+        v.end(move r)
+    }
+    v.end(move scroll)
+
+    // Composer
+    let comp = v.open_row("composer", ui.Box {
+        align: .Center,
+        gap: 10.0,
+        pad: ui.Insets.xy(18.0, 12.0),
+        style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0 }),
+    })
+    v.field(
+        "draft",
+        "Message ${m.active_bot_name}",
+        m.draft,
+        ui.FieldSpec { h: .Fixed(40.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 12.0) },
+        |move x: str| -> Msg { Msg { key: "draft", value: move x } },
+    )
+    v.on_key(.Enter, ui.Mods {}, Msg { key: "send" })
+    pill_btn(mut v, t, "send", "Send", true, 80.0)
+    v.end(move comp)
+    v.end(move main)
+}
+
+priv fn draw_lists(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let main = v.open_col("lists", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
+    txt(mut v, "h", "Lists", 20.0, ui.FACE_BOLD, t.ink)
+
+    let add = v.open_row("add-task", ui.Box { gap: 10.0, align: .Center })
+    v.field(
+        "task-input",
+        "Add a task",
+        m.new_task,
+        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 10.0) },
+        |move x: str| -> Msg { Msg { key: "task-input", value: move x } },
+    )
+    v.on_key(.Enter, ui.Mods {}, Msg { key: "add-task" })
+    pill_btn(mut v, t, "add-task", "Add", true, 80.0)
+    v.end(move add)
+
+    let list = v.open_scroll("recs", ui.Box { h: .Fill, gap: 8.0 })
+    for i in 0..m.records.len() {
+        let r = m.records[i]
+        let row = v.open_row_ix(i, ui.Box {
+            align: .Center,
+            gap: 12.0,
+            pad: ui.Insets.xy(14.0, 12.0),
+            style: v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.active), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
+        })
+        v.on_click(Msg { key: "cycle-rec:${r.id}", value: r.status.clone() })
+        v.text_box("t", r.title, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(t.ink) }))
+        let badge_c = if r.status == "done" { ui.Color.srgb(34, 197, 94, 1.0) } else if r.status == "doing" { ui.Color.srgb(249, 115, 22, 1.0) } else { t.muted }
+        let b = v.open_row("st", ui.Box { w: .Fixed(68.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 4.0), style: fill(mut v, badge_c.with_alpha(0.18), 8.0) })
+        v.text_box("l", r.status, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(badge_c), text_align: .Some(.Center) }))
+        v.end(move b)
+        v.end(move row)
+    }
+    v.end(move list)
+    v.end(move main)
+}
+
+priv fn draw_vault(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let main = v.open_col("vault", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
+    txt(mut v, "h", "Vault", 20.0, ui.FACE_BOLD, t.ink)
+
+    let add = v.open_row("add-v", ui.Box { gap: 10.0, align: .Center })
+    v.field(
+        "v-name",
+        "Key name",
+        m.new_vault_name,
+        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 13.5, ui.FACE_MONO, 10.0) },
+        |move x: str| -> Msg { Msg { key: "v-name", value: move x } },
+    )
+    v.field(
+        "v-val",
+        "Secret value",
+        m.new_vault_val,
+        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 13.5, ui.FACE_MONO, 10.0) },
+        |move x: str| -> Msg { Msg { key: "v-val", value: move x } },
+    )
+    pill_btn(mut v, t, "add-vault", "Save", true, 84.0)
+    v.end(move add)
+
+    let list = v.open_scroll("vlist", ui.Box { h: .Fill, gap: 8.0 })
+    for i in 0..m.vault.len() {
+        let item = m.vault[i]
+        let shown = m.revealed_vault == item.id
+        let row = v.open_row_ix(i, ui.Box {
+            align: .Center,
+            gap: 12.0,
+            pad: ui.Insets.xy(14.0, 12.0),
+            style: v.style(ui.Style { bg: .Some(t.raised), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
+        })
+        let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
+        v.text_box("n", item.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MONO), color: .Some(t.ink) }))
+        if shown {
+            let vst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.red), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
+            let tf = ui.TextField { read_only: true, value: item.value.clone() }
+            v.text_field("val", "code-line", tf, ui.FieldSpec { h: .Fixed(18.0), style: vst }, |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } })
+        } else {
+            v.text_box("val", "••••••••••••••••  (${item.origin})", .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.muted) }))
+        }
+        v.end(move info)
+        pill_btn(mut v, t, "reveal:${item.id}", if shown { "Hide" } else { "Reveal" }, false, 84.0)
+        v.end(move row)
+    }
+    v.end(move list)
+    v.end(move main)
+}
+
+priv fn draw_routines(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let main = v.open_col("routines", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
+    txt(mut v, "h", "Routines", 20.0, ui.FACE_BOLD, t.ink)
+    let list = v.open_scroll("rlist", ui.Box { h: .Fill, gap: 8.0 })
+    for i in 0..m.routines.len() {
+        let r = m.routines[i]
+        let row = v.open_row_ix(i, ui.Box {
+            align: .Center,
+            gap: 12.0,
+            pad: ui.Insets.xy(14.0, 12.0),
+            style: v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.active), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
+        })
+        v.on_click(Msg { key: "toggle-rtn:${r.id}", value: if r.active { "1" } else { "0" } })
+        let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
+        v.text_box("n", r.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
+        v.text_box("sc", r.schedule, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+        v.end(move info)
+        txt(mut v, "st", if r.active { "Active" } else { "Paused" }, 13.0, ui.FACE_SEMIBOLD, if r.active { ui.Color.srgb(34, 197, 94, 1.0) } else { t.muted })
+        v.end(move row)
+    }
+    v.end(move list)
+    v.end(move main)
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let t = theme(m.dark)
+    if !m.signed_in {
+        draw_login(mut v, m, t)
+        return
+    }
+    let root = v.open_stack("window", ui.Box { h: .Fill, style: fill(mut v, t.bg, 0.0) })
+    let layout = v.open_row("root", ui.Box { h: .Fill })
+    draw_rail(mut v, m, t)
+    draw_sidebar(mut v, m, t)
+    if m.tab == "lists" {
+        draw_lists(mut v, m, t)
+    } else if m.tab == "vault" {
+        draw_vault(mut v, m, t)
+    } else if m.tab == "routines" {
+        draw_routines(mut v, m, t)
+    } else {
+        draw_chat(mut v, m, t)
+    }
+    v.end(move layout)
+    if m.creating {
+        draw_new_bot_dialog(mut v, m, t)
+    }
+    v.end(move root)
+}
+
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let k = msg.key
+    if k == "noop" {
+        return move cmds
+    }
+    if k == "signin" {
+        m.signed_in = true
+        return move cmds
+    }
+    if k == "theme" {
+        m.dark = !m.dark
+        return move cmds
+    }
+    if k == "open-new-bot" {
+        m.creating = true
+        m.new_bot_name = ""
+        m.new_bot_space = "personal"
+        m.new_bot_color = "red"
+        return move cmds
+    }
+    if k == "close-new-bot" {
+        m.creating = false
+        return move cmds
+    }
+    if k.starts_with("new-bot-space:") {
+        m.new_bot_space = std.text.strip_prefix(k, "new-bot-space:") ?? "personal"
+        return move cmds
+    }
+    if k.starts_with("new-bot-color:") {
+        m.new_bot_color = std.text.strip_prefix(k, "new-bot-color:") ?? "red"
+        return move cmds
+    }
+    if k == "draft" {
+        m.draft = msg.value
+        return move cmds
+    }
+    if k == "new-bot-input" {
+        m.new_bot_name = msg.value
+        return move cmds
+    }
+    if k == "task-input" {
+        m.new_task = msg.value
+        return move cmds
+    }
+    if k == "v-name" {
+        m.new_vault_name = msg.value
+        return move cmds
+    }
+    if k == "v-val" {
+        m.new_vault_val = msg.value
+        return move cmds
+    }
+    if k.starts_with("tab:") {
+        m.tab = std.text.strip_prefix(k, "tab:") ?? "chat"
+        return move cmds
+    }
+    if k.starts_with("bot:") {
+        m.active_bot = std.text.strip_prefix(k, "bot:") ?? "scout"
+        m.tab = "chat"
+        refresh_all(mut m)
+        return move cmds
+    }
+    if k == "send" {
+        let text = m.draft.trim()
+        if !text.is_empty() {
+            m.draft = ""
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                db_send_message(mut db, m.active_bot, m.active_bot_name, text)
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    if k == "create-bot" {
+        let name = m.new_bot_name.trim()
+        if !name.is_empty() {
+            m.new_bot_name = ""
+            m.creating = false
+            m.bot_seq += 1
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                let bid = db_create_bot(mut db, m.new_bot_space, name, m.new_bot_color, m.bot_seq)
+                m.active_bot = bid
+                m.tab = "chat"
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    if k == "add-task" {
+        let title = m.new_task.trim()
+        if !title.is_empty() {
+            m.new_task = ""
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                db_add_record(mut db, title)
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    if k.starts_with("cycle-rec:") {
+        let id_str = std.text.strip_prefix(k, "cycle-rec:") ?? "0"
+        let id_opt: Option<i64> = try std.num.parse_i64(id_str)
+        if id_opt is .Some(rid) {
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                db_cycle_record(mut db, rid, msg.value)
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    if k == "add-vault" {
+        let name = m.new_vault_name.trim()
+        let val = m.new_vault_val.trim()
+        if !name.is_empty() && !val.is_empty() {
+            m.new_vault_name = ""
+            m.new_vault_val = ""
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                db_add_vault(mut db, name, val)
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    if k.starts_with("reveal:") {
+        let id_str = std.text.strip_prefix(k, "reveal:") ?? "-1"
+        let id_opt: Option<i64> = try std.num.parse_i64(id_str)
+        if id_opt is .Some(vid) {
+            m.revealed_vault = if m.revealed_vault == vid { -1 } else { vid }
+        }
+        return move cmds
+    }
+    if k.starts_with("toggle-rtn:") {
+        let id_str = std.text.strip_prefix(k, "toggle-rtn:") ?? "0"
+        let id_opt: Option<i64> = try std.num.parse_i64(id_str)
+        if id_opt is .Some(rid) {
+            if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
+                db_toggle_routine(mut db, rid, msg.value == "1")
+                std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
+                refresh_all(mut m)
+            }
+        }
+        return move cmds
+    }
+    move cmds
+}

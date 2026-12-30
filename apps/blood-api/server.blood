@@ -1,0 +1,124 @@
+namespace bloodapi
+
+pub fn dispatch_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> http.Response needs { sql.Db, ConfigSvc, http.SseHub, http.Client, std.sys.Clock, std.sys.Random } {
+    if handle_account_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_spaces_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_bots_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_threads_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_workspace_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_pages_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_routines_skills_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_security_vault_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_integrations_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_computers_meetings_rpc(path, ctx, input) is .Some(r) { return r }
+    rpc_err(404u16, "NOT_FOUND", "Unknown RPC route: $path")
+}
+
+pub layer BloodApiExchange: http.Exchange needs { sql.Db, ConfigSvc, http.SseHub, http.Client, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add_stream(http.Method.Post, "/rpc/notifications/subscribe", 2u32)?
+        b.add_stream(http.Method.Post, "/rpc/threads/subscribe", 3u32)?
+        b.add_stream(http.Method.Post, "/rpc/pages/followCollections", 4u32)?
+        b.add_with_plan(http.Method.Post, "/rpc/*path", 5u32, http.BodyPlan.Buffer { max_bytes: .Some(16_777_216u64) })?
+        b.add(http.Method.Get, "/api/auth/*path", 6u32)?
+        b.add(http.Method.Post, "/api/auth/*path", 7u32)?
+        b.add_with_plan(http.Method.Post, "/api/artifacts", 8u32, http.BodyPlan.Buffer { max_bytes: .Some(20_971_520u64) })?
+        b.add(http.Method.Post, "/api/voice/speak", 9u32)?
+        b.add(http.Method.Options, "/*path", 10u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        match req.route_id() {
+            1u32 => {
+                let cfg = ConfigSvc.get()
+                let body = "{\"ok\":true,\"engine\":\"blood-api\",\"mode\":${j_quote(cfg.mode)},\"db\":${j_quote(cfg.db_kind)}}"
+                http.Outcome.Reply(json_response(200u16, body))
+            },
+            2u32 => {
+                let .Some(ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(rpc_err(401u16, "UNAUTHORIZED", "Sign in required."))
+                }
+                let topic = "user:${ctx.user_id}"
+                let _ = http.SseHub.subscribe(meta.conn_id, topic)
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data("{\"json\":{\"type\":\"heartbeat\"}}"))
+                http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+            },
+            3u32 => {
+                let .Some(ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(rpc_err(401u16, "UNAUTHORIZED", "Sign in required."))
+                }
+                let input = parse_rpc_input(req)
+                let bot_id = j_str(input, "botId")
+                let group_id = j_str(input, "groupId")
+                let side_id = j_str(input, "sideThreadId")
+                if side_id.is_empty() { side_id = j_str(input, "sideChatId") }
+                let tid = resolve_or_create_thread(ctx.space_id, bot_id, group_id, side_id)
+                let topic = "thread:$tid"
+                let _ = http.SseHub.subscribe(meta.conn_id, topic)
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data("{\"json\":{\"type\":\"heartbeat\"}}"))
+                http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+            },
+            4u32 => {
+                let .Some(_ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(rpc_err(401u16, "UNAUTHORIZED", "Sign in required."))
+                }
+                let input = parse_rpc_input(req)
+                let page_id = j_str(input, "pageId")
+                let topic = "page:$page_id"
+                let _ = http.SseHub.subscribe(meta.conn_id, topic)
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data("{\"json\":{\"type\":\"tick\"}}"))
+                http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+            },
+            5u32 => {
+                let rpc_path = req.param(0) ?? ""
+                if rpc_path == "health" {
+                    return http.Outcome.Reply(rpc_ok("{\"ok\":true,\"engine\":\"blood-api\"}"))
+                }
+                let .Some(ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(rpc_err(401u16, "UNAUTHORIZED", "Sign in required."))
+                }
+                let input = parse_rpc_input(req)
+                http.Outcome.Reply(dispatch_rpc(rpc_path, ctx, input))
+            },
+            6u32 => {
+                let auth_path = req.param(0) ?? ""
+                http.Outcome.Reply(handle_auth_get(auth_path, req))
+            },
+            7u32 => {
+                let auth_path = req.param(0) ?? ""
+                http.Outcome.Reply(handle_auth_post(auth_path, req))
+            },
+            8u32 => {
+                let .Some(ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(json_response(401u16, "{\"message\":\"Unauthorized\"}"))
+                }
+                http.Outcome.Reply(handle_artifact_upload(req, ctx))
+            },
+            9u32 => {
+                let .Some(ctx) = resolve_auth(req) else {
+                    return http.Outcome.Reply(json_response(401u16, "{\"message\":\"Unauthorized\"}"))
+                }
+                http.Outcome.Reply(handle_voice_speak(req, ctx))
+            },
+            10u32 => {
+                http.Outcome.Reply(http.Response.no_content())
+            },
+            _ => http.Outcome.Reply(json_response(404u16, "{\"message\":\"Not found\"}")),
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
+        let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-rakazo-space-id, x-rakazo-signup-surface, x-rakazo-file-name")
+        let _ = try head.headers.set("Access-Control-Expose-Headers", "set-auth-token")
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}

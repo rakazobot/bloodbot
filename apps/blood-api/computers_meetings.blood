@@ -1,0 +1,403 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct ComputerRow {
+    pub id: str,
+    pub space_id: str,
+    pub bot_id: str,
+    pub status: str,
+    pub keep_awake_until: str,
+    pub disk_warning_dismissed: i64,
+    pub files_json: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct MeetingRow {
+    pub id: str,
+    pub bot_id: str,
+    pub title: str,
+    pub meeting_url: str,
+    pub status: str,
+    pub shared: i64,
+    pub transcript_json: str,
+    pub started_at: str,
+    pub ended_at: str,
+}
+
+priv fn cm_kv_get(key: str) -> Option<str> needs { sql.Db } {
+    sql"SELECT v FROM kv_state WHERE k = $key LIMIT 1".scalar_opt<str>() ?? .None
+}
+
+priv fn cm_kv_set(key: str, val: str) needs { sql.Db, std.sys.Clock } {
+    let now = now_iso()
+    let _ = try sql"DELETE FROM kv_state WHERE k = $key".exec()
+    let _ = try sql"INSERT INTO kv_state(k, v, updated_at) VALUES($key, $val, $now)".exec()
+}
+
+priv fn ensure_computer(space_id: str, bot_id: str) -> ComputerRow needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let found = sql"SELECT id, space_id, bot_id, status, keep_awake_until, disk_warning_dismissed, files_json, updated_at FROM computers WHERE space_id = $space_id AND bot_id = $bot_id LIMIT 1".query_opt<ComputerRow>() ?? .None
+    if found is .Some(row) {
+        return row
+    }
+    let id = new_id("cmp")
+    let now = now_iso()
+    let _ = try sql"INSERT INTO computers(id, space_id, bot_id, status, keep_awake_until, disk_warning_dismissed, files_json, updated_at) VALUES($id, $space_id, $bot_id, 'stopped', '', 0, '[]', $now)".exec()
+    ComputerRow {
+        id,
+        space_id: space_id.clone(),
+        bot_id: bot_id.clone(),
+        status: "stopped",
+        keep_awake_until: "",
+        disk_warning_dismissed: 0,
+        files_json: "[]",
+        updated_at: now,
+    }
+}
+
+priv fn format_computer_status(r: ComputerRow) -> str {
+    let awake_json = if r.keep_awake_until.is_empty() { "null" } else { j_quote(r.keep_awake_until) }
+    "{\"state\":${j_quote(r.status)},\"computerId\":${j_quote(r.id)},\"awakeUntil\":$awake_json,\"diskFullPercent\":18,\"canControl\":true}"
+}
+
+priv fn format_meeting(r: MeetingRow) -> str {
+    let shared_str = if i2b(r.shared) { "true" } else { "false" }
+    let ended_json = if r.ended_at.is_empty() { "null" } else { j_quote(r.ended_at) }
+    "{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"title\":${j_quote(r.title)},\"meetingUrl\":${j_quote(r.meeting_url)},\"status\":${j_quote(r.status)},\"shared\":$shared_str,\"startedAt\":${j_quote(r.started_at)},\"endedAt\":$ended_json}"
+}
+
+priv fn meeting_calendar_state_json(user_id: str) -> str needs { sql.Db } {
+    let connected = false
+    let auto_join = "off"
+    if cm_kv_get("meeting_cal:$user_id") is .Some(raw) {
+        let v = std.json.Value.parse(raw) ?? .Null
+        if v.is_object() {
+            connected = j_bool(v, "connected", false)
+            let aj = j_str(v, "autoJoin")
+            if !aj.is_empty() { auto_join = aj }
+        }
+    }
+    let conn_str = if connected { "true" } else { "false" }
+    "{\"available\":true,\"connected\":$conn_str,\"disconnecting\":false,\"connecting\":false,\"autoJoin\":${j_quote(auto_join)},\"events\":[]}"
+}
+
+pub fn handle_computers_meetings_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    // -------------------------------------------------------------------------
+    // Computers
+    // -------------------------------------------------------------------------
+    if path == "computer/status" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        return .Some(rpc_ok(format_computer_status(row)))
+    }
+
+    if path == "computer/boot" || path == "computer/restart" || path == "computer/recover" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let now = now_iso()
+        let _ = try sql"UPDATE computers SET status = 'running', updated_at = $now WHERE id = ${row.id}".exec()
+        row.status = "running"
+        row.updated_at = now
+        return .Some(rpc_ok(format_computer_status(row)))
+    }
+
+    if path == "computer/stop" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let now = now_iso()
+        let _ = try sql"UPDATE computers SET status = 'stopped', updated_at = $now WHERE id = ${row.id}".exec()
+        row.status = "stopped"
+        row.updated_at = now
+        return .Some(rpc_ok(format_computer_status(row)))
+    }
+
+    if path == "computer/erase" || path == "computer/reset" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let now = now_iso()
+        let _ = try sql"UPDATE computers SET status = 'stopped', keep_awake_until = '', files_json = '[]', updated_at = $now WHERE id = ${row.id}".exec()
+        row.status = "stopped"
+        row.keep_awake_until = ""
+        row.files_json = "[]"
+        row.updated_at = now
+        return .Some(rpc_ok(format_computer_status(row)))
+    }
+
+    if path == "computer/keepAwake" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let until = j_str(input, "until")
+        if until.is_empty() { until = j_str(input, "awakeUntil") }
+        let enabled = j_bool(input, "enabled", true)
+        if !enabled {
+            until = ""
+        } else if until.is_empty() {
+            until = "2099-01-01T00:00:00Z"
+        }
+        let now = now_iso()
+        let _ = try sql"UPDATE computers SET keep_awake_until = $until, updated_at = $now WHERE id = ${row.id}".exec()
+        row.keep_awake_until = until
+        row.updated_at = now
+        return .Some(rpc_ok(format_computer_status(row)))
+    }
+
+    if path == "computer/dismissDiskWarning" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let now = now_iso()
+        let _ = try sql"UPDATE computers SET disk_warning_dismissed = 1, updated_at = $now WHERE id = ${row.id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "computer/dismissUpdate" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "computer/files" {
+        let bot_id = j_str(input, "botId")
+        let row = ensure_computer(ctx.space_id, bot_id)
+        let parsed = std.json.Value.parse(row.files_json) ?? .Null
+        if parsed.is_array() {
+            return .Some(rpc_ok(row.files_json))
+        }
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "computer/readFile" {
+        return .Some(rpc_ok("{\"content\":\"\",\"encoding\":\"utf-8\"}"))
+    }
+
+    if path == "computer/uploadFile" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "computer/downloadFile" {
+        return .Some(rpc_ok("{\"content\":\"\",\"encoding\":\"base64\"}"))
+    }
+
+    if path == "computer/preview" {
+        return .Some(rpc_ok("{\"url\":null,\"available\":false}"))
+    }
+
+    if path == "computer/takeover" {
+        return .Some(rpc_ok("{\"ok\":true,\"active\":true}"))
+    }
+
+    if path == "computer/release" || path == "computer/releaseInterrupted" {
+        return .Some(rpc_ok("{\"ok\":true,\"active\":false}"))
+    }
+
+    if path == "computer/input" || path == "computer/heartbeat" || path == "computer/restoreHomeVersion" || path == "computer/update" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "computer/screenUrl" || path == "computer/terminalUrl" {
+        return .Some(rpc_ok("{\"url\":null}"))
+    }
+
+    if path == "computer/commands" || path == "computer/homeVersions" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "computer/updates" {
+        return .Some(rpc_ok("{\"available\":false,\"version\":null}"))
+    }
+
+    if path.starts_with("computerProvider/") {
+        return .Some(rpc_ok("{\"provider\":\"local\",\"configured\":true,\"ok\":true}"))
+    }
+
+    if path.starts_with("cloudComputers/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Meetings & Meeting Calendar
+    // -------------------------------------------------------------------------
+    if path == "meetings/list" {
+        let rows = sql"SELECT id, bot_id, title, meeting_url, status, shared, transcript_json, started_at, ended_at FROM meetings WHERE space_id = ${ctx.space_id} ORDER BY started_at DESC".query_as<MeetingRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(format_meeting(r))
+        }
+        return .Some(rpc_ok("{\"enabled\":true,\"meetings\":${join_json_array(items)}}"))
+    }
+
+    if path == "meetings/join" {
+        let bot_id = j_str(input, "botId")
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = "Meeting" }
+        let url = j_str(input, "meetingUrl").trim()
+        if url.is_empty() { url = j_str(input, "url").trim() }
+        let id = new_id("mtg")
+        let now = now_iso()
+        let _ = try sql"INSERT INTO meetings(id, space_id, bot_id, title, meeting_url, status, shared, transcript_json, started_at, ended_at) VALUES($id, ${ctx.space_id}, $bot_id, $title, $url, 'active', 0, '[]', $now, '')".exec()
+        let row = MeetingRow {
+            id,
+            bot_id,
+            title,
+            meeting_url: url,
+            status: "active",
+            shared: 0,
+            transcript_json: "[]",
+            started_at: now,
+            ended_at: "",
+        }
+        return .Some(rpc_ok(format_meeting(row)))
+    }
+
+    if path == "meetings/leave" {
+        let mid = j_str(input, "meetingId")
+        if mid.is_empty() { mid = j_str(input, "id") }
+        if !mid.is_empty() {
+            let now = now_iso()
+            let _ = try sql"UPDATE meetings SET status = 'ended', ended_at = $now WHERE id = $mid AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "meetings/transcript" {
+        let mid = j_str(input, "meetingId")
+        if mid.is_empty() { mid = j_str(input, "id") }
+        let turns = "[]"
+        if !mid.is_empty() {
+            let raw = sql"SELECT transcript_json FROM meetings WHERE id = $mid AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+            if raw is .Some(t) {
+                let parsed = std.json.Value.parse(t) ?? .Null
+                if parsed.is_array() { turns = t }
+            }
+        }
+        return .Some(rpc_ok("{\"attendees\":[],\"attendeesComplete\":true,\"turns\":$turns,\"artifactAvailable\":false}"))
+    }
+
+    if path == "meetings/shareTranscript" {
+        let mid = j_str(input, "meetingId")
+        if mid.is_empty() { mid = j_str(input, "id") }
+        let shared = j_bool(input, "shared", true)
+        if !mid.is_empty() {
+            let s_i = b2i(shared)
+            let _ = try sql"UPDATE meetings SET shared = $s_i WHERE id = $mid AND space_id = ${ctx.space_id}".exec()
+        }
+        let s_str = if shared { "true" } else { "false" }
+        return .Some(rpc_ok("{\"ok\":true,\"shared\":$s_str}"))
+    }
+
+    if path == "meetings/deleteTranscript" {
+        let mid = j_str(input, "meetingId")
+        if mid.is_empty() { mid = j_str(input, "id") }
+        if !mid.is_empty() {
+            let _ = try sql"UPDATE meetings SET transcript_json = '[]' WHERE id = $mid AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "meetings/ask" {
+        return .Some(rpc_ok("{\"answer\":\"\",\"ok\":true}"))
+    }
+
+    if path == "meetingCalendar/status" || path == "meetingCalendar/upcoming" {
+        return .Some(rpc_ok(meeting_calendar_state_json(ctx.user_id)))
+    }
+
+    if path == "meetingCalendar/begin" {
+        return .Some(rpc_ok("{\"authorizationUrl\":\"\",\"ok\":true}"))
+    }
+
+    if path == "meetingCalendar/complete" || path == "meetingCalendar/connectAccount" {
+        let auto_join = "off"
+        if cm_kv_get("meeting_cal:${ctx.user_id}") is .Some(raw) {
+            let v = std.json.Value.parse(raw) ?? .Null
+            let aj = j_str(v, "autoJoin")
+            if !aj.is_empty() { auto_join = aj }
+        }
+        cm_kv_set("meeting_cal:${ctx.user_id}", "{\"connected\":true,\"autoJoin\":${j_quote(auto_join)}}")
+        return .Some(rpc_ok("{\"ok\":true,\"connected\":true}"))
+    }
+
+    if path == "meetingCalendar/disconnect" {
+        cm_kv_set("meeting_cal:${ctx.user_id}", "{\"connected\":false,\"autoJoin\":\"off\"}")
+        return .Some(rpc_ok("{\"ok\":true,\"connected\":false}"))
+    }
+
+    if path == "meetingCalendar/autoJoin" {
+        let mode = j_str(input, "mode")
+        if mode.is_empty() { mode = j_str(input, "autoJoin") }
+        if mode.is_empty() { mode = "off" }
+        let connected = false
+        if cm_kv_get("meeting_cal:${ctx.user_id}") is .Some(raw) {
+            let v = std.json.Value.parse(raw) ?? .Null
+            connected = j_bool(v, "connected", false)
+        }
+        let conn_str = if connected { "true" } else { "false" }
+        cm_kv_set("meeting_cal:${ctx.user_id}", "{\"connected\":$conn_str,\"autoJoin\":${j_quote(mode)}}")
+        return .Some(rpc_ok("{\"ok\":true,\"autoJoin\":${j_quote(mode)}}"))
+    }
+
+    if path == "meetingCalendar/select" || path == "meetingCalendar/skip" || path == "meetingCalendar/removeSeries" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phone Calls & Notifications & Misc
+    // -------------------------------------------------------------------------
+    if path == "phoneCalls/transcript" {
+        return .Some(rpc_ok("{\"turns\":[],\"status\":\"ended\"}"))
+    }
+
+    if path == "phoneCalls/say" || path == "phoneCalls/end" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "notifications/declineIncomingCall"
+        || path == "notifications/registerPush"
+        || path == "notifications/unregisterPush"
+        || path == "notifications/registerDesktopPush"
+        || path == "notifications/registerCallPush"
+        || path == "notifications/followWorkActivity"
+        || path == "notifications/registerWorkActivityStarts"
+        || path == "notifications/subscribeCalls"
+    {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("devices/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("deployment/") {
+        if path == "deployment/status" || path == "deployment/info" {
+            return .Some(rpc_ok("{\"mode\":\"local\",\"ready\":true,\"version\":\"0.1.0-blood\"}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("updater/") {
+        if path == "updater/check" || path == "updater/status" {
+            return .Some(rpc_ok("{\"updateAvailable\":false,\"version\":\"0.1.0-blood\"}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("analytics/") {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("externalConversations/") {
+        if path.ends_with("list") {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "links/favicon" {
+        return .Some(rpc_ok("{\"url\":null,\"dataUrl\":null}"))
+    }
+
+    .None
+}

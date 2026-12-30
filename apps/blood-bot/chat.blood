@@ -8,8 +8,8 @@ priv fn bubble(mut v: ui.View<Msg>, t: Theme, key: str, body: str, user: bool, m
     let row = v.open_row(key, ui.Box { justify: if user { .End } else { .Start } })
     let b = v.open_col("bubble", ui.Box { w: .Fixed(width), pad: ui.Insets.xy(16.0, 12.0), style: fill(mut v, if user { t.user } else { t.raised }, 19.0) })
     if !id.is_empty() { v.on_click(click("options:$id", "Message options")) }
-    if !user && (body.contains("|") && body.contains("\n") || body.starts_with("## ") || body.starts_with("### ") || body.starts_with("# ") || body.contains("\n#") || body.contains("\n- ") || body.starts_with("- ") || body.contains("```") || body.starts_with("> ")) {
-        formatted(mut v, t, body,width-32.0)
+    if !user {
+        formatted(mut v, t, body, width - 32.0)
     } else { v.text_box("content", body, .Fill, .Hug, v.style(ui.Style { font, color: .Some(t.ink) })) }
     v.end(move b)
     v.end(move row)
@@ -368,39 +368,4 @@ priv fn chat(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.end(move composer)
     v.end(move bottom)
     v.end(move body)
-}
-
-// Keep the original message intact for quoting and copying.
-priv fn formatted(mut v: ui.View<Msg>, t: Theme, body: str,width:f32) {
-    let code = false
-    let lines = body.split("\n")
-    let next=0u64
-    for i in 0..lines.len() {
-        if i<next {continue}
-        let line = lines[i].clone()
-        if line.starts_with("```") { code = !code; continue }
-        if !code && parse_table(lines,i) is .Some(tab) {
-            let block=v.open_col_ix(i,ui.Box {})
-            draw_table(mut v,t,tab,width)
-            v.end(move block)
-            next=tab.next
-            continue
-        }
-        let pt = 15.0f32
-        let face = 0u8
-        let ink = t.ink
-        if code { face = ui.FACE_MONO; pt = 13.0 }
-        else if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
-            let at = if line.starts_with("# ") { 2u64 } else if line.starts_with("## ") { 3u64 } else { 4u64 }
-            line = line[at..line.len()].clone()
-            face = 2
-            pt = 17.0
-        } else if line.starts_with("- ") { line = "•  ${line[2..line.len()]}" }
-        else if line.starts_with("> ") { ink = t.muted; line = "│  ${line[2..line.len()]}" }
-        let part = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, if line.is_empty() { 4.0 } else { 2.0 }) })
-        if !line.is_empty() {
-            v.text_box("line", line, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(ink) }))
-        }
-        v.end(move part)
-    }
 }

@@ -1,0 +1,82 @@
+namespace bloodapi
+
+pub struct AuthCtx {
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+    pub space_id: str,
+    pub token: str,
+}
+
+pub struct AppConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 3100u16,
+    pub mode: str = "local",
+    pub db_kind: str = "sqlite",
+    pub db_path: str = "bloodbot.db",
+    pub demo: bool = false,
+    pub open_registration: bool = true,
+    pub phone_pairing: bool = false,
+    pub llm_api_key: str = "",
+    pub llm_base_url: str = "",
+    pub llm_model: str = "",
+}
+
+pub shareable service ConfigSvc {
+    fn get() -> AppConfig;
+}
+
+pub layer StaticConfig(cfg: AppConfig): ConfigSvc {
+    fn get() -> AppConfig { cfg.clone() }
+}
+
+@derive(sql.Row)
+priv struct SessionUserRow {
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct SpaceIdRow {
+    pub id: str,
+}
+
+pub fn resolve_auth(req: http.Request) -> Option<AuthCtx> needs { sql.Db } {
+    let token = req.bearer() ?? { return .None }
+    if token.is_empty() { return .None }
+    let row = sql"SELECT u.id AS user_id, u.email AS email, u.name AS name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = $token LIMIT 1".query_opt<SessionUserRow>() ?? .None
+    let .Some(u) = row else { return .None }
+    let space_id = req.header("x-rakazo-space-id") ?? ""
+    if space_id.is_empty() {
+        let sp = sql"SELECT s.id AS id FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ${u.user_id} ORDER BY s.created_at ASC LIMIT 1".query_opt<SpaceIdRow>() ?? .None
+        if sp is .Some(s) {
+            space_id = s.id
+        }
+    }
+    .Some(AuthCtx {
+        user_id: u.user_id,
+        email: u.email,
+        name: u.name,
+        space_id,
+        token,
+    })
+}
+
+pub fn publish_user_notice(user_id: str, notice_type: str) needs { http.SseHub } {
+    let topic = "user:$user_id"
+    let payload = "{\"json\":{\"type\":${j_quote(notice_type)}}}"
+    let _ = http.SseHub.publish(topic, http.SseFrame.data(payload))
+}
+
+pub fn publish_thread_event(thread_id: str, event_json: str) needs { http.SseHub } {
+    let topic = "thread:$thread_id"
+    let payload = "{\"json\":$event_json}"
+    let _ = http.SseHub.publish(topic, http.SseFrame.data(payload))
+}
+
+pub fn publish_page_tick(page_id: str) needs { http.SseHub } {
+    let topic = "page:$page_id"
+    let payload = "{\"json\":{\"type\":\"tick\"}}"
+    let _ = http.SseHub.publish(topic, http.SseFrame.data(payload))
+}

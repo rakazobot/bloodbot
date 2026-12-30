@@ -11,6 +11,12 @@
 		"benchmark": "node scripts/rakazo.mjs benchmark",
 		"parity": "node scripts/rakazo.mjs parity",
 		"update": "node scripts/rakazo.mjs update",
-		"metrics": "node scripts/metrics.mjs"
+		"metrics": "node scripts/metrics.mjs",
+		"api:check": "cd apps/blood-api && blood check",
+		"api:test": "cd apps/blood-api && blood test",
+		"api:build": "cd apps/blood-api && mkdir -p build && blood build -o build/blood-api",
+		"api:dev": "cd apps/blood-api && ./build/blood-api --demo --port 3100 --db ./bloodbot.db",
+		"web:build": "bash apps/blood-web/build.sh",
+		"web:serve": "cd apps/blood-web/dist && python3 -m http.server 4173 --bind 127.0.0.1"
 	}
 }

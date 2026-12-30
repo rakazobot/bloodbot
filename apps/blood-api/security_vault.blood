@@ -1,0 +1,429 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct VaultItemRow {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub secret_value: str,
+    pub notes: str,
+    pub bots_json: str,
+}
+
+@derive(sql.Row)
+priv struct ApiKeyRow {
+    pub id: str,
+    pub name: str,
+    pub prefix: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ApprovalRuleRow {
+    pub id: str,
+    pub bot_id: str,
+    pub tool_name: str,
+    pub mode: str,
+}
+
+@derive(sql.Row)
+priv struct TrustedSiteRow {
+    pub id: str,
+    pub host: str,
+}
+
+@derive(sql.Row)
+priv struct AiConsentRow {
+    pub id: str,
+    pub scope_key: str,
+    pub status: str,
+}
+
+priv fn sv_kv_get(key: str) -> Option<str> needs { sql.Db } {
+    sql"SELECT v FROM kv_state WHERE k = $key LIMIT 1".scalar_opt<str>() ?? .None
+}
+
+priv fn sv_kv_set(key: str, val: str, now: str) needs { sql.Db } {
+    let _ = try sql"DELETE FROM kv_state WHERE k = $key".exec()
+    let _ = try sql"INSERT INTO kv_state(k, v, updated_at) VALUES($key, $val, $now)".exec()
+}
+
+priv fn sv_extract_host(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("https://") {
+        s = s[8..s.len()].clone()
+    } else if s.starts_with("http://") {
+        s = s[7..s.len()].clone()
+    }
+    if (try s.find("/")) is .Ok(idx) {
+        s = s[0..idx].clone()
+    }
+    if (try s.find("?")) is .Ok(idx) {
+        s = s[0..idx].clone()
+    }
+    if (try s.find("#")) is .Ok(idx) {
+        s = s[0..idx].clone()
+    }
+    if (try s.find(":")) is .Ok(idx) {
+        s = s[0..idx].clone()
+    }
+    s.trim().lower()
+}
+
+priv fn sv_api_keys_json(user_id: str) -> str needs { sql.Db } {
+    let rows = sql"SELECT id, name, prefix, created_at FROM api_keys WHERE user_id = $user_id ORDER BY created_at DESC".query_as<ApiKeyRow>() ?? []
+    let items: Vec<str> = []
+    for r in rows {
+        items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)},\"prefix\":${j_quote(r.prefix)},\"createdAt\":${j_quote(r.created_at)}}")
+    }
+    join_json_array(items)
+}
+
+priv fn sv_auto_review_mode(user_id: str, field: str) -> str needs { sql.Db } {
+    let raw = sv_kv_get("auto_review:$user_id") ?? "{}"
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    let val = j_str(parsed, field)
+    if val.is_empty() { "ask" } else { val }
+}
+
+priv fn sv_approval_rules_json(user_id: str) -> str needs { sql.Db } {
+    let rows = sql"SELECT id, bot_id, tool_name, mode FROM approval_rules WHERE user_id = $user_id ORDER BY created_at ASC".query_as<ApprovalRuleRow>() ?? []
+    let items: Vec<str> = []
+    for r in rows {
+        items.push("{\"id\":${j_quote(r.id)},\"matchKind\":\"tool\",\"matchValue\":${j_quote(r.tool_name)},\"effect\":${j_quote(r.mode)}}")
+    }
+    join_json_array(items)
+}
+
+priv fn sv_upsert_consent(user_id: str, scope: str, status: str, now: str) needs { sql.Db, std.sys.Random } {
+    let existing = sql"SELECT id, scope_key, status FROM ai_consents WHERE user_id = $user_id AND scope_key = $scope LIMIT 1".query_opt<AiConsentRow>() ?? .None
+    if existing is .Some(r) {
+        let _ = try sql"UPDATE ai_consents SET status = $status, updated_at = $now WHERE id = ${r.id}".exec()
+    } else {
+        let id = new_id("con")
+        let _ = try sql"INSERT INTO ai_consents(id, user_id, scope_key, status, updated_at) VALUES($id, $user_id, $scope, $status, $now)".exec()
+    }
+}
+
+pub fn handle_security_vault_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    // ---- Vault ----
+    if path == "vault/list" {
+        let rows = sql"SELECT id, name, kind, secret_value, notes, bots_json FROM vault_items WHERE user_id = ${ctx.user_id} ORDER BY name ASC".query_as<VaultItemRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let title = if r.notes.is_empty() { r.name } else { r.notes }
+            let origin = if r.kind.is_empty() { "user" } else { r.kind }
+            items.push("{\"name\":${j_quote(r.name)},\"title\":${j_quote(title)},\"origin\":${j_quote(origin)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "vault/put" {
+        let dest = j_get(input, "destination")
+        let name = j_str(dest, "name").trim()
+        if name.is_empty() { name = j_str(input, "name").trim() }
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "BAD_REQUEST", "Secret name is required"))
+        }
+        let origin = j_str(dest, "origin").trim()
+        if origin.is_empty() { origin = j_str(input, "origin").trim() }
+        if origin.is_empty() { origin = "user" }
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = name.clone() }
+        let value = j_str(input, "value")
+
+        let existing = sql"SELECT id, name, kind, secret_value, notes, bots_json FROM vault_items WHERE user_id = ${ctx.user_id} AND name = $name LIMIT 1".query_opt<VaultItemRow>() ?? .None
+        if existing is .Some(r) {
+            let _ = try sql"UPDATE vault_items SET kind = $origin, notes = $title, secret_value = $value, updated_at = $now WHERE id = ${r.id}".exec()
+        } else {
+            let id = new_id("vlt")
+            let _ = try sql"INSERT INTO vault_items(id, user_id, space_id, name, kind, secret_value, notes, bots_json, created_at, updated_at) VALUES($id, ${ctx.user_id}, ${ctx.space_id}, $name, $origin, $value, $title, '[]', $now, $now)".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"name\":${j_quote(name)}}"))
+    }
+
+    if path == "vault/reveal" {
+        let dest = j_get(input, "destination")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = j_str(dest, "name").trim() }
+        let found = sql"SELECT id, name, kind, secret_value, notes, bots_json FROM vault_items WHERE user_id = ${ctx.user_id} AND name = $name LIMIT 1".query_opt<VaultItemRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Secret not found"))
+        }
+        return .Some(rpc_ok("{\"value\":${j_quote(r.secret_value)}}"))
+    }
+
+    if path == "vault/remove" {
+        let dest = j_get(input, "destination")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = j_str(dest, "name").trim() }
+        let _ = try sql"DELETE FROM vault_items WHERE user_id = ${ctx.user_id} AND name = $name".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "vault/activity" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "vault/bots" {
+        let name = j_str(input, "name").trim()
+        if !name.is_empty() {
+            let found = sql"SELECT id, name, kind, secret_value, notes, bots_json FROM vault_items WHERE user_id = ${ctx.user_id} AND name = $name LIMIT 1".query_opt<VaultItemRow>() ?? .None
+            if found is .Some(r) {
+                let parsed = std.json.Value.parse(r.bots_json) ?? .Null
+                if parsed.is_array() {
+                    return .Some(rpc_ok(parsed.encode()))
+                }
+            }
+        }
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "vault/import" {
+        let items_v = j_get(input, "items")
+        let imported: i64 = 0
+        if items_v.is_array() {
+            for i in 0..items_v.len() {
+                let it = items_v.at(i) ?? .Null
+                let name = j_str(it, "name").trim()
+                if name.is_empty() { continue }
+                let value = j_str(it, "value")
+                let title = j_str(it, "title").trim()
+                if title.is_empty() { title = name.clone() }
+                let origin = j_str(it, "origin").trim()
+                if origin.is_empty() { origin = "import" }
+                let existing = sql"SELECT id, name, kind, secret_value, notes, bots_json FROM vault_items WHERE user_id = ${ctx.user_id} AND name = $name LIMIT 1".query_opt<VaultItemRow>() ?? .None
+                if existing is .Some(r) {
+                    let _ = try sql"UPDATE vault_items SET kind = $origin, notes = $title, secret_value = $value, updated_at = $now WHERE id = ${r.id}".exec()
+                } else {
+                    let id = new_id("vlt")
+                    let _ = try sql"INSERT INTO vault_items(id, user_id, space_id, name, kind, secret_value, notes, bots_json, created_at, updated_at) VALUES($id, ${ctx.user_id}, ${ctx.space_id}, $name, $origin, $value, $title, '[]', $now, $now)".exec()
+                }
+                imported = imported + 1
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"imported\":$imported}"))
+    }
+
+    // ---- API Keys ----
+    if path == "apiKeys/list" {
+        return .Some(rpc_ok(sv_api_keys_json(ctx.user_id)))
+    }
+
+    if path == "apiKeys/create" {
+        let id = new_id("key")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "API Key" }
+        let raw_tok = new_token()
+        let full_key = "rkz_$raw_tok"
+        let prefix = full_key[0..12]
+        let key_hash = hash_password(full_key, id)
+        let _ = try sql"INSERT INTO api_keys(id, user_id, space_id, name, prefix, key_hash, created_at, last_used_at) VALUES($id, ${ctx.user_id}, ${ctx.space_id}, $name, $prefix, $key_hash, $now, '')".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"name\":${j_quote(name)},\"key\":${j_quote(full_key)}}"))
+    }
+
+    if path == "apiKeys/revoke" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "keyId") }
+        let _ = try sql"DELETE FROM api_keys WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "apiKeys/settingsPage" {
+        let keys_json = sv_api_keys_json(ctx.user_id)
+        return .Some(rpc_ok("{\"keys\":$keys_json}"))
+    }
+
+    // ---- Approvals & AutoReview ----
+    if path == "autoReview/get" {
+        let mode = sv_auto_review_mode(ctx.user_id, "mode")
+        let away_mode = sv_auto_review_mode(ctx.user_id, "awayMode")
+        return .Some(rpc_ok("{\"mode\":${j_quote(mode)},\"awayMode\":${j_quote(away_mode)},\"checkerAvailable\":false}"))
+    }
+
+    if path == "autoReview/set" {
+        let mode = sv_auto_review_mode(ctx.user_id, "mode")
+        let away_mode = sv_auto_review_mode(ctx.user_id, "awayMode")
+        if j_opt_str(input, "mode") is .Some(v) { mode = v }
+        if j_opt_str(input, "awayMode") is .Some(v) { away_mode = v }
+        let stored = "{\"mode\":${j_quote(mode)},\"awayMode\":${j_quote(away_mode)}}"
+        sv_kv_set("auto_review:${ctx.user_id}", stored, now)
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"mode\":${j_quote(mode)},\"awayMode\":${j_quote(away_mode)},\"checkerAvailable\":false}"))
+    }
+
+    if path == "approvalRules/list" {
+        return .Some(rpc_ok(sv_approval_rules_json(ctx.user_id)))
+    }
+
+    if path == "approvalRules/effective" {
+        let mode = sv_auto_review_mode(ctx.user_id, "mode")
+        let away_mode = sv_auto_review_mode(ctx.user_id, "awayMode")
+        let rules_json = sv_approval_rules_json(ctx.user_id)
+        return .Some(rpc_ok("{\"target\":{\"scope\":\"account\"},\"mode\":${j_quote(mode)},\"awayMode\":${j_quote(away_mode)},\"rules\":$rules_json}"))
+    }
+
+    if path == "approvalRules/set" {
+        let id = j_str(input, "id")
+        let match_val = j_str(input, "matchValue").trim()
+        if match_val.is_empty() { match_val = j_str(input, "toolName").trim() }
+        if match_val.is_empty() { match_val = j_str(input, "tool").trim() }
+        let effect = j_str(input, "effect").trim()
+        if effect.is_empty() { effect = j_str(input, "mode").trim() }
+        if effect.is_empty() { effect = "ask" }
+        let bot_id = j_str(input, "botId")
+
+        if !id.is_empty() {
+            let existing = sql"SELECT id, bot_id, tool_name, mode FROM approval_rules WHERE id = $id AND user_id = ${ctx.user_id} LIMIT 1".query_opt<ApprovalRuleRow>() ?? .None
+            if existing is .Some(r) {
+                let new_tool = if match_val.is_empty() { r.tool_name } else { match_val }
+                let _ = try sql"UPDATE approval_rules SET tool_name = $new_tool, mode = $effect WHERE id = ${r.id}".exec()
+                publish_user_notice(ctx.user_id, "preferences")
+                return .Some(rpc_ok("{\"id\":${j_quote(r.id)},\"matchKind\":\"tool\",\"matchValue\":${j_quote(new_tool)},\"effect\":${j_quote(effect)}}"))
+            }
+        }
+        if !match_val.is_empty() {
+            let existing_by_tool = sql"SELECT id, bot_id, tool_name, mode FROM approval_rules WHERE user_id = ${ctx.user_id} AND tool_name = $match_val LIMIT 1".query_opt<ApprovalRuleRow>() ?? .None
+            if existing_by_tool is .Some(r) {
+                let _ = try sql"UPDATE approval_rules SET mode = $effect WHERE id = ${r.id}".exec()
+                publish_user_notice(ctx.user_id, "preferences")
+                return .Some(rpc_ok("{\"id\":${j_quote(r.id)},\"matchKind\":\"tool\",\"matchValue\":${j_quote(match_val)},\"effect\":${j_quote(effect)}}"))
+            }
+        }
+        let new_rule_id = if id.is_empty() { new_id("apr") } else { id }
+        let _ = try sql"INSERT INTO approval_rules(id, user_id, space_id, bot_id, tool_name, mode, created_at) VALUES($new_rule_id, ${ctx.user_id}, ${ctx.space_id}, $bot_id, $match_val, $effect, $now)".exec()
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"id\":${j_quote(new_rule_id)},\"matchKind\":\"tool\",\"matchValue\":${j_quote(match_val)},\"effect\":${j_quote(effect)}}"))
+    }
+
+    if path == "approvalRules/remove" {
+        let id = j_str(input, "id")
+        let match_val = j_str(input, "matchValue").trim()
+        if match_val.is_empty() { match_val = j_str(input, "toolName").trim() }
+        if !id.is_empty() {
+            let _ = try sql"DELETE FROM approval_rules WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+        } else if !match_val.is_empty() {
+            let _ = try sql"DELETE FROM approval_rules WHERE tool_name = $match_val AND user_id = ${ctx.user_id}".exec()
+        }
+        publish_user_notice(ctx.user_id, "preferences")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- Trusted Link Sites ----
+    if path == "trustedLinkSites/list" {
+        let rows = sql"SELECT id, host FROM trusted_link_sites WHERE user_id = ${ctx.user_id} ORDER BY host ASC".query_as<TrustedSiteRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(j_quote(r.host))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "trustedLinkSites/trust" {
+        let raw = j_str(input, "url")
+        if raw.is_empty() { raw = j_str(input, "site") }
+        if raw.is_empty() { raw = j_str(input, "host") }
+        let host = sv_extract_host(raw)
+        if host.is_empty() {
+            return .Some(rpc_err(400u16, "BAD_REQUEST", "Valid URL or host is required"))
+        }
+        let existing = sql"SELECT id, host FROM trusted_link_sites WHERE user_id = ${ctx.user_id} AND host = $host LIMIT 1".query_opt<TrustedSiteRow>() ?? .None
+        if existing is .None {
+            let id = new_id("tls")
+            let _ = try sql"INSERT INTO trusted_link_sites(id, user_id, host, created_at) VALUES($id, ${ctx.user_id}, $host, $now)".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"site\":${j_quote(host)}}"))
+    }
+
+    if path == "trustedLinkSites/remove" {
+        let site = j_str(input, "site").trim().lower()
+        if site.is_empty() { site = sv_extract_host(j_str(input, "url")) }
+        if site.is_empty() { site = j_str(input, "host").trim().lower() }
+        let _ = try sql"DELETE FROM trusted_link_sites WHERE user_id = ${ctx.user_id} AND host = $site".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- AI Consent ----
+    let consent_scope = j_str(input, "scope").trim()
+    if consent_scope.is_empty() { consent_scope = j_str(input, "scopeKey").trim() }
+    if consent_scope.is_empty() { consent_scope = "default" }
+
+    if path == "aiConsent/status" {
+        let found = sql"SELECT id, scope_key, status FROM ai_consents WHERE user_id = ${ctx.user_id} AND scope_key = $consent_scope LIMIT 1".query_opt<AiConsentRow>() ?? .None
+        if found is .Some(r) {
+            let allowed_s = if r.status == "allowed" { "true" } else { "false" }
+            return .Some(rpc_ok("{\"allowed\":$allowed_s,\"status\":${j_quote(r.status)}}"))
+        }
+        return .Some(rpc_ok("{\"allowed\":false,\"status\":\"pending\"}"))
+    }
+
+    if path == "aiConsent/allow" {
+        sv_upsert_consent(ctx.user_id, consent_scope, "allowed", now)
+        return .Some(rpc_ok("{\"allowed\":true,\"status\":\"allowed\"}"))
+    }
+
+    if path == "aiConsent/decline" {
+        sv_upsert_consent(ctx.user_id, consent_scope, "declined", now)
+        return .Some(rpc_ok("{\"allowed\":false,\"status\":\"declined\"}"))
+    }
+
+    if path == "aiConsent/revoke" {
+        let _ = try sql"DELETE FROM ai_consents WHERE user_id = ${ctx.user_id} AND scope_key = $consent_scope".exec()
+        return .Some(rpc_ok("{\"allowed\":false,\"status\":\"pending\"}"))
+    }
+
+    // ---- Payments & Audit ----
+    let wallet_key = "payment_wallet:${ctx.user_id}"
+    let limit_key = "spending_limit:${ctx.user_id}"
+
+    if path == "paymentWallet/status" {
+        let status = sv_kv_get(wallet_key) ?? "disconnected"
+        if status.is_empty() { status = "disconnected" }
+        return .Some(rpc_ok("{\"status\":${j_quote(status)}}"))
+    }
+
+    if path == "paymentWallet/connect" {
+        sv_kv_set(wallet_key, "connected", now)
+        return .Some(rpc_ok("{\"status\":\"connected\",\"ok\":true}"))
+    }
+
+    if path == "paymentWallet/disconnect" {
+        sv_kv_set(wallet_key, "disconnected", now)
+        return .Some(rpc_ok("{\"status\":\"disconnected\",\"ok\":true}"))
+    }
+
+    if path == "spendingLimit/get" {
+        let raw = sv_kv_get(limit_key) ?? ""
+        if raw.is_empty() || raw == "null" {
+            return .Some(rpc_ok("{\"limitCents\":null,\"spentCents\":0}"))
+        }
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        if parsed.as_i64() is .Some(n) {
+            return .Some(rpc_ok("{\"limitCents\":$n,\"spentCents\":0}"))
+        }
+        return .Some(rpc_ok("{\"limitCents\":null,\"spentCents\":0}"))
+    }
+
+    if path == "spendingLimit/set" {
+        let lim_v = j_get(input, "limitCents")
+        if lim_v.is_null() {
+            sv_kv_set(limit_key, "null", now)
+            return .Some(rpc_ok("{\"limitCents\":null,\"spentCents\":0}"))
+        }
+        let lim = j_i64(input, "limitCents", 0)
+        sv_kv_set(limit_key, "$lim", now)
+        return .Some(rpc_ok("{\"limitCents\":$lim,\"spentCents\":0}"))
+    }
+
+    if path == "spendingLimit/payments" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "audit/events" || path == "security/events" {
+        return .Some(rpc_ok("{\"events\":[],\"nextCursor\":null}"))
+    }
+
+    .None
+}

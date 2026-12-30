@@ -1,0 +1,161 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct LlmCredRow {
+    pub provider: str,
+    pub model_id: str,
+    pub base_url: str,
+    pub api_key: str,
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out = s.trim()
+    while out.len() > 0 && out[out.len() - 1..out.len()] == "/" {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn resolve_default_base_url(provider: str) -> str {
+    let p = provider.trim().lower()
+    if p.contains("openai") && !p.contains("openrouter") {
+        return "https://api.openai.com/v1"
+    }
+    "https://openrouter.ai/api/v1"
+}
+
+priv fn resolve_default_model(base_url: str) -> str {
+    if base_url.lower().contains("api.openai.com") {
+        return "gpt-4o-mini"
+    }
+    "openai/gpt-4o-mini"
+}
+
+priv fn try_remote_completion(
+    base_url: str,
+    api_key: str,
+    model: str,
+    bot_name: str,
+    instructions: str,
+    user_text: str,
+) -> Option<str> needs { http.Client } {
+    let clean_base = trim_trailing_slash(base_url)
+    if clean_base.is_empty() || api_key.is_empty() {
+        return .None
+    }
+    let endpoint = "$clean_base/chat/completions"
+    let sys_prompt = if instructions.trim().is_empty() {
+        "You are $bot_name, a concise and helpful AI assistant."
+    } else {
+        "You are $bot_name. ${instructions.trim()}"
+    }
+    let body = "{\"model\":${j_quote(model)},\"messages\":[{\"role\":\"system\",\"content\":${j_quote(sys_prompt)}},{\"role\":\"user\",\"content\":${j_quote(user_text)}}]}"
+    let req0 = http.ClientRequest.post(endpoint).with_json_body(body)
+    let req_res = try req0.with_bearer(api_key)
+    let .Ok(req) = req_res else { return .None }
+    let resp_res = try http.Client.execute(req)
+    let .Ok(resp) = resp_res else { return .None }
+    if !resp.is_ok() {
+        return .None
+    }
+    let root = std.json.Value.parse_bytes(resp.body.view_of()) ?? .Null
+    let choices = j_get(root, "choices")
+    if !choices.is_array() || choices.len() == 0 {
+        return .None
+    }
+    let first = choices.at(0) ?? .Null
+    let msg = j_get(first, "message")
+    let content = j_str(msg, "content").trim()
+    if content.is_empty() {
+        return .None
+    }
+    .Some(content)
+}
+
+priv fn local_generate_reply(
+    bot_name: str,
+    instructions: str,
+    user_text: str,
+) -> str needs { std.sys.Clock } {
+    let name = if bot_name.trim().is_empty() { "Assistant" } else { bot_name.trim() }
+    let trimmed = user_text.trim()
+    if trimmed.is_empty() {
+        return "Hi! I'm **$name**. Send me a question, task, or note and I'll help you work through it."
+    }
+
+    let q = trimmed.lower()
+    let ts = now_iso()
+
+    if q == "hi" || q == "hello" || q == "hey" || q == "yo" || q == "hola" {
+        if !instructions.trim().is_empty() {
+            return "Hello! I'm **$name**. I'm ready to help — let me know what you'd like to tackle first."
+        }
+        return "Hello! I'm **$name**. What would you like to work on today?"
+    }
+
+    if q.contains("table") || q.contains("compare") || q.contains("comparison") || q.contains("matrix") {
+        return "Here is a structured breakdown from **$name** for your request (*\"$trimmed\"*):\n\n| Item | Status | Priority | Notes |\n| --- | --- | --- | --- |\n| Core objective | Ready | High | Scoped from your prompt |\n| Key trade-offs | Reviewed | Medium | Balanced for speed and clarity |\n| Next milestone | Pending | High | Ready to execute on confirmation |\n\nLet me know which rows or columns you'd like me to expand."
+    }
+
+    if q.contains("code") || q.contains("snippet") || q.contains("function") || q.contains("script") || q.contains("sql") || q.contains("json") {
+        return "Here is a clean starting template from **$name** for *\"$trimmed\"*:\n\n```ts\nexport function runTask(input: string): { ok: boolean; summary: string } {\n  const cleaned = input.trim();\n  return {\n    ok: cleaned.length > 0,\n    summary: \"Processed: \" + cleaned,\n  };\n}\n```\n\n- Keep inputs validated at the boundary.\n- Return structured output so downstream callers can compose it cleanly.\n\nTell me your target language or constraints if you want me to tailor this further."
+    }
+
+    if q.contains("status") || q.contains("summary") || q.contains("recap") || q.contains("report") || q.contains("brief") {
+        return "### $name — Status Summary\n\n- **Timestamp:** `$ts`\n- **Topic:** $trimmed\n- **State:** On track (local mode active)\n\n**Key Takeaways**\n- Request captured and organized in this thread.\n- No blocking issues detected.\n- Ready for follow-up questions or action items."
+    }
+
+    if q.contains("plan") || q.contains("checklist") || q.contains("steps") || q.contains("todo") || q.contains("task") {
+        return "### Action Plan ($name)\n\nFor **\"$trimmed\"**, here is a focused sequence:\n\n1. **Clarify scope** — lock down the target outcome and constraints.\n2. **Draft the first pass** — produce the minimal working version.\n3. **Review & refine** — tighten edge cases and verify results.\n4. **Wrap up** — summarize decisions and next owners.\n\nWould you like me to start on step 1?"
+    }
+
+    let role_note = if !instructions.trim().is_empty() {
+        "\n- **Focus:** Keeping your instructions in mind while responding."
+    } else {
+        ""
+    }
+    "**$name** received your message:\n\n> $trimmed\n\n- **Quick take:** I've logged this in our thread and can help break it down, draft content, compare options, or turn it into a checklist.$role_note\n- **Next step:** Reply with any extra details or ask for a table, plan, summary, or code snippet."
+}
+
+pub fn generate_reply(
+    user_id: str,
+    bot_name: str,
+    instructions: str,
+    user_text: str,
+) -> str needs { sql.Db, ConfigSvc, http.Client, std.sys.Clock } {
+    let cred = sql"SELECT provider, model_id, base_url, api_key FROM model_credentials WHERE user_id = $user_id AND api_key != '' ORDER BY is_default DESC, created_at DESC LIMIT 1".query_opt<LlmCredRow>() ?? .None
+    if cred is .Some(c) {
+        let key = c.api_key.trim()
+        if !key.is_empty() {
+            let base = c.base_url.trim()
+            if base.is_empty() {
+                base = resolve_default_base_url(c.provider)
+            }
+            let model = c.model_id.trim()
+            if model.is_empty() {
+                model = resolve_default_model(base)
+            }
+            if try_remote_completion(base, key, model, bot_name, instructions, user_text) is .Some(reply) {
+                return reply
+            }
+        }
+    }
+
+    let cfg = ConfigSvc.get()
+    let cfg_key = cfg.llm_api_key.trim()
+    if !cfg_key.is_empty() {
+        let base = cfg.llm_base_url.trim()
+        if base.is_empty() {
+            base = "https://openrouter.ai/api/v1"
+        }
+        let model = cfg.llm_model.trim()
+        if model.is_empty() {
+            model = resolve_default_model(base)
+        }
+        if try_remote_completion(base, cfg_key, model, bot_name, instructions, user_text) is .Some(reply) {
+            return reply
+        }
+    }
+
+    local_generate_reply(bot_name, instructions, user_text)
+}

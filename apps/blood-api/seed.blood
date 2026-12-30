@@ -1,0 +1,68 @@
+namespace bloodapi
+
+pub fn seed_demo_data() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let existing = sql"SELECT id FROM users WHERE email = 'demo@example.test' LIMIT 1".scalar_opt<str>()?
+    if existing is .Some(_) { return }
+
+    let now = now_iso()
+    let uid = "usr_demo"
+    let pwh = make_password_hash("demo-password-1234")
+    let prefs = "{\"botAvatarSet\":\"organic\",\"labs\":[\"dashboard\",\"mail\",\"calendar\",\"lists\",\"pages\",\"meetings\"],\"chatPreferences\":{\"streamReplies\":true,\"shortReplies\":false}}"
+    let _ = sql"INSERT INTO users(id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json, created_at, updated_at) VALUES($uid, 'demo@example.test', 'Demo', $pwh, 1, 'UTC', $prefs, '{}', $now, $now)".exec()?
+
+    let sp_personal = "spc_personal"
+    let sp_studio = "spc_studio"
+    let _ = sql"INSERT INTO spaces(id, name, kind, owner_user_id, org_id, settings_json, policy_json, created_at) VALUES($sp_personal, 'Personal', 'personal', $uid, '', '{}', '{}', $now)".exec()?
+    let _ = sql"INSERT INTO spaces(id, name, kind, owner_user_id, org_id, settings_json, policy_json, created_at) VALUES($sp_studio, 'Studio', 'shared', $uid, '', '{}', '{}', $now)".exec()?
+
+    let _ = sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES('smem_1', $sp_personal, $uid, 'demo@example.test', 'Demo', 'owner', 'active', $now)".exec()?
+    let _ = sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES('smem_2', $sp_studio, $uid, 'demo@example.test', 'Demo', 'owner', 'active', $now)".exec()?
+
+    // Seed bots matching BloodBot's visual identity
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_scout', $sp_personal, 'Scout', 'Research & Ops Assistant', 'Fast triage, research, and workspace automation', 'Be concise, structured, and helpful.', '#3B82F6::shape_4', 0, 1, 1, 'scout', $now, $now)".exec()?
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_writer', $sp_personal, 'Writer', 'Editorial & Drafting', 'Drafts clear docs, emails, and release notes', 'Write clearly and directly.', '#8B5CF6::shape_7', 1, 1, 0, 'writer', $now, $now)".exec()?
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_atlas', $sp_personal, 'Atlas', 'Systems & Code', 'Helps with architecture, benchmarks, and debugging', 'Provide crisp technical answers.', '#EF4444::shape_1', 2, 0, 1, '', $now, $now)".exec()?
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_research', $sp_personal, 'Research', 'Deep Dives', 'Compares options and summarizes findings', 'Cite concrete trade-offs.', '#E5E7EB::shape_2', 3, 0, 0, '', $now, $now)".exec()?
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_design', $sp_personal, 'Design', 'UI & Visual Polish', 'Reviews layouts, typography, and flows', 'Focus on clarity and simplicity.', '#06B6D4::shape_0', 4, 0, 0, '', $now, $now)".exec()?
+    let _ = sql"INSERT INTO bots(id, space_id, name, title, description, instructions, color, position, pinned, computer_enabled, email_local_part, created_at, updated_at) VALUES('bot_editor', $sp_studio, 'Editor', 'Studio Reviewer', 'Reviews shared Studio content', 'Keep feedback actionable.', '#F97316::shape_3', 0, 1, 0, '', $now, $now)".exec()?
+
+    // Seed Scout conversation with a rich Markdown table & welcome message
+    let _ = sql"INSERT INTO threads(id, space_id, bot_id, group_id, title, cursor, created_at, updated_at) VALUES('thr_scout', $sp_personal, 'bot_scout', '', 'Scout', 2, $now, $now)".exec()?
+    let u_text = "Show me the local Blood backend status and what is running."
+    let u_blocks = "[{\"kind\":\"text\",\"text\":${j_quote(u_text)}}]"
+    let _ = sql"INSERT INTO messages(id, thread_id, space_id, seq, role, author_id, bot_id, run_id, text, blocks_json, reactions_json, pinned, created_at) VALUES('msg_seed_1', 'thr_scout', $sp_personal, 1, 'user', $uid, 'bot_scout', '', $u_text, $u_blocks, '[]', 0, $now)".exec()?
+
+    let b_text = "BloodBot is now connected to the pure **Blood** backend (`blood-api`) running locally on embedded `bsqlite` — zero Node.js and zero external PostgreSQL needed.\n\n| Subsystem | Engine | Mode | Status |\n| --- | --- | --- | --- |\n| HTTP + SSE | `pkg/http` (`Exchange` + `SseHub`) | Local & Server | Ready |\n| Database | `pkg/sql` (`bsqlite` / `pg`) | Dual-mode | Connected |\n| Auth & Sessions | Native BLAKE3 + Bearer | Local & Server | Active |\n| Workspace Apps | Lists, Calendar, Mail, Pages | Persisted | Synced |\n\nTry sending a message, creating a list or calendar event, or opening **Settings → Vault** and **Chat details**."
+    let b_blocks = "[{\"kind\":\"text\",\"text\":${j_quote(b_text)}}]"
+    let _ = sql"INSERT INTO messages(id, thread_id, space_id, seq, role, author_id, bot_id, run_id, text, blocks_json, reactions_json, pinned, created_at) VALUES('msg_seed_2', 'thr_scout', $sp_personal, 2, 'bot', 'bot_scout', 'bot_scout', 'run_seed_1', $b_text, $b_blocks, '[]', 1, $now)".exec()?
+    let _ = sql"INSERT INTO runs(id, thread_id, space_id, bot_id, status, retryable, prompt_text, created_at, updated_at) VALUES('run_seed_1', 'thr_scout', $sp_personal, 'bot_scout', 'completed', 0, $u_text, $now, $now)".exec()?
+
+    // Seed Writer conversation
+    let _ = sql"INSERT INTO threads(id, space_id, bot_id, group_id, title, cursor, created_at, updated_at) VALUES('thr_writer', $sp_personal, 'bot_writer', '', 'Writer', 1, $now, $now)".exec()?
+    let w_text = "Ready to draft! Ask me to write a launch post, summarize notes, or turn a reply into a private page."
+    let w_blocks = "[{\"kind\":\"text\",\"text\":${j_quote(w_text)}}]"
+    let _ = sql"INSERT INTO messages(id, thread_id, space_id, seq, role, author_id, bot_id, run_id, text, blocks_json, reactions_json, pinned, created_at) VALUES('msg_seed_3', 'thr_writer', $sp_personal, 1, 'bot', 'bot_writer', 'bot_writer', 'run_seed_2', $w_text, $w_blocks, '[]', 0, $now)".exec()?
+
+    // Seed a sample List (Collection) with records
+    let col_schema = "{\"fields\":[{\"id\":\"title\",\"name\":\"Task\",\"type\":\"text\",\"primary\":true,\"required\":true},{\"id\":\"status\",\"name\":\"Status\",\"type\":\"single_select\",\"required\":false,\"options\":[{\"id\":\"todo\",\"label\":\"To do\"},{\"id\":\"doing\",\"label\":\"In progress\"},{\"id\":\"done\",\"label\":\"Done\"}]}]}"
+    let _ = sql"INSERT INTO collections(id, space_id, name, description, schema_json, view_json, archived, version, created_at, updated_at) VALUES('col_launch', $sp_personal, 'Blood Backend Launch', 'Track local and server milestones', $col_schema, '[{\"type\":\"board\",\"groupByFieldId\":\"status\"}]', 0, 1, $now, $now)".exec()?
+    let _ = sql"INSERT INTO collection_records(id, collection_id, space_id, values_json, archived, created_at, updated_at) VALUES('rec_1', 'col_launch', $sp_personal, '{\"title\":\"Embedded bsqlite local mode\",\"status\":\"done\"}', 0, $now, $now)".exec()?
+    let _ = sql"INSERT INTO collection_records(id, collection_id, space_id, values_json, archived, created_at, updated_at) VALUES('rec_2', 'col_launch', $sp_personal, '{\"title\":\"PostgreSQL server mode via pkg/pg\",\"status\":\"done\"}', 0, $now, $now)".exec()?
+    let _ = sql"INSERT INTO collection_records(id, collection_id, space_id, values_json, archived, created_at, updated_at) VALUES('rec_3', 'col_launch', $sp_personal, '{\"title\":\"Measure memory & binary footprint\",\"status\":\"doing\"}', 0, $now, $now)".exec()?
+
+    // Seed Calendar entry
+    let _ = sql"INSERT INTO calendar_entries(id, space_id, title, description, start_at, end_at, all_day, location, color, created_at, updated_at) VALUES('cal_1', $sp_personal, 'BloodBot E2E Review', 'Verify native client against pure Blood backend', '2026-12-30T17:00:00Z', '2026-12-30T18:00:00Z', 0, 'Localhost', '#3B82F6', $now, $now)".exec()?
+
+    // Seed Mail labels and thread
+    let _ = sql"INSERT INTO mail_labels(id, space_id, name, color, created_at) VALUES('lbl_important', $sp_personal, 'Important', '#EF4444', $now)".exec()?
+    let _ = sql"INSERT INTO mail_labels(id, space_id, name, color, created_at) VALUES('lbl_releases', $sp_personal, 'Releases', '#3B82F6', $now)".exec()?
+    let mail_msgs = "[{\"id\":\"mmsg_1\",\"fromName\":\"BloodBot Team\",\"fromAddress\":\"hello@bloodbot.local\",\"text\":\"Welcome to BloodBot running on the native Blood backend!\",\"sent\":false,\"to\":[\"demo@example.test\"]}]"
+    let _ = sql"INSERT INTO mail_threads(id, space_id, mailbox, subject, from_addr, to_addr, snippet, unread, starred, archived, labels_json, messages_json, updated_at) VALUES('mthr_1', $sp_personal, 'inbox', 'Welcome to pure Blood backend', 'hello@bloodbot.local', 'demo@example.test', 'Welcome to BloodBot running on the native Blood backend!', 1, 0, 0, '[\"lbl_releases\"]', $mail_msgs, $now)".exec()?
+
+    // Seed Vault item, Routine, Memory, API key, Trusted site, Computer
+    let _ = sql"INSERT INTO vault_items(id, user_id, space_id, name, kind, secret_value, notes, created_at, updated_at) VALUES('vlt_1', $uid, $sp_personal, 'DEMO_API_TOKEN', 'bearer', 'demo-secret-value', 'Sample local vault entry', $now, $now)".exec()?
+    let _ = sql"INSERT INTO routines(id, space_id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, created_at, updated_at) VALUES('rtn_1', $sp_personal, 'bot_scout', 'Morning Summary', 'Summarize open tasks and unread mail.', '[\"0 9 * * 1-5\"]', 'UTC', 1, 1, $now, $now)".exec()?
+    let _ = sql"INSERT INTO memories(id, user_id, space_id, bot_id, scope, content, version, created_at, updated_at) VALUES('mem_1', $uid, $sp_personal, '', 'user', 'Prefers concise answers and native macOS performance.', 1, $now, $now)".exec()?
+    let _ = sql"INSERT INTO trusted_link_sites(id, user_id, host, created_at) VALUES('tls_1', $uid, 'blood-lang.org', $now)".exec()?
+    let _ = sql"INSERT INTO computers(id, space_id, bot_id, status, keep_awake_until, disk_warning_dismissed, files_json, updated_at) VALUES('cmp_scout', $sp_personal, 'bot_scout', 'running', '', 0, '[]', $now)".exec()?
+}

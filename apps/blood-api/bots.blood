@@ -1,0 +1,757 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct BtBotRow {
+    pub id: str,
+    pub space_id: str,
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub instructions: str,
+    pub previous_instructions: str,
+    pub color: str,
+    pub section_id: str,
+    pub position: i64,
+    pub conversation_mode: str,
+    pub notify_on_finish: i64,
+    pub archived: i64,
+    pub pinned: i64,
+    pub muted: i64,
+    pub snoozed_until: str,
+    pub unread_count: i64,
+    pub computer_enabled: i64,
+    pub email_local_part: str,
+    pub email_recipient: str,
+    pub webhook_secret: str,
+    pub access_json: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct BtArchivedRow {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct BtEmailRow {
+    pub id: str,
+    pub email_local_part: str,
+    pub email_recipient: str,
+}
+
+@derive(sql.Row)
+priv struct BtSectionRow {
+    pub id: str,
+    pub name: str,
+    pub position: i64,
+}
+
+@derive(sql.Row)
+priv struct BtGroupRow {
+    pub id: str,
+    pub space_id: str,
+    pub name: str,
+    pub description: str,
+    pub members_json: str,
+    pub archived: i64,
+    pub pinned: i64,
+    pub muted: i64,
+    pub snoozed_until: str,
+    pub unread_count: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct BtSecretRow {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub notes: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+priv fn bt_nullable_str(s: str) -> str {
+    if s.is_empty() { "null" } else { j_quote(s) }
+}
+
+priv fn bt_resolve_bot_id(input: std.json.Value) -> str {
+    let bid = j_str(input, "botId")
+    if !bid.is_empty() { return bid }
+    j_str(input, "id")
+}
+
+priv fn bt_resolve_group_id(input: std.json.Value) -> str {
+    let gid = j_str(input, "groupId")
+    if !gid.is_empty() { return gid }
+    j_str(input, "id")
+}
+
+priv fn bt_email_obj_json(local_part: str, recipient: str) -> str {
+    if local_part.is_empty() { return "null" }
+    let addr = "${local_part}@bots.local"
+    let recips = if recipient.is_empty() { "[]" } else { "[${j_quote(recipient)}]" }
+    "{\"address\":${j_quote(addr)},\"domain\":\"bots.local\",\"allowedRecipients\":$recips}"
+}
+
+priv fn bt_bot_full_json(b: BtBotRow) -> str {
+    let email_addr = if b.email_local_part.is_empty() {
+        "null"
+    } else {
+        j_quote("${b.email_local_part}@bots.local")
+    }
+    "{\"id\":${j_quote(b.id)},\"name\":${j_quote(b.name)},\"title\":${j_quote(b.title)},\"description\":${j_quote(b.description)},\"instructions\":${j_quote(b.instructions)},\"previousInstructions\":${j_quote(b.previous_instructions)},\"color\":${j_quote(b.color)},\"sectionId\":${bt_nullable_str(b.section_id)},\"position\":${b.position},\"conversationMode\":${j_quote(b.conversation_mode)},\"notifyOnFinish\":${if i2b(b.notify_on_finish) { "true" } else { "false" }},\"computerEnabled\":${if i2b(b.computer_enabled) { "true" } else { "false" }},\"emailAddress\":$email_addr,\"pinned\":${if i2b(b.pinned) { "true" } else { "false" }},\"muted\":${if i2b(b.muted) { "true" } else { "false" }},\"archived\":${if i2b(b.archived) { "true" } else { "false" }},\"snoozedUntil\":${bt_nullable_str(b.snoozed_until)},\"unread\":${b.unread_count},\"createdAt\":${j_quote(b.created_at)},\"updatedAt\":${j_quote(b.updated_at)}}"
+}
+
+priv fn bt_group_full_json(g: BtGroupRow) -> str {
+    let members = if g.members_json.is_empty() { "[]" } else { g.members_json.clone() }
+    "{\"id\":${j_quote(g.id)},\"name\":${j_quote(g.name)},\"description\":${j_quote(g.description)},\"members\":$members,\"pinned\":${if i2b(g.pinned) { "true" } else { "false" }},\"muted\":${if i2b(g.muted) { "true" } else { "false" }},\"archived\":${if i2b(g.archived) { "true" } else { "false" }},\"snoozedUntil\":${bt_nullable_str(g.snoozed_until)},\"unread\":${g.unread_count},\"createdAt\":${j_quote(g.created_at)},\"updatedAt\":${j_quote(g.updated_at)}}"
+}
+
+priv fn bt_fetch_bot(space_id: str, bot_id: str) -> Option<BtBotRow> needs { sql.Db } {
+    sql"SELECT id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at FROM bots WHERE id = $bot_id AND space_id = $space_id LIMIT 1".query_opt<BtBotRow>() ?? .None
+}
+
+priv fn bt_fetch_group(space_id: str, group_id: str) -> Option<BtGroupRow> needs { sql.Db } {
+    sql"SELECT id, space_id, name, description, members_json, archived, pinned, muted, snoozed_until, unread_count, created_at, updated_at FROM groups WHERE id = $group_id AND space_id = $space_id LIMIT 1".query_opt<BtGroupRow>() ?? .None
+}
+
+priv fn bt_templates_json() -> str {
+    let items: Vec<str> = []
+    items.push("{\"id\":\"tpl_writer\",\"name\":\"Writer\",\"title\":\"Editorial & Writing Assistant\",\"description\":\"Drafts, edits, and refines clear prose, emails, and documents.\",\"instructions\":\"You are a sharp, concise writer. Match the user's tone, cut filler, and structure drafts clearly.\",\"color\":\"#8B5CF6::shape_1\",\"category\":\"writing\"}")
+    items.push("{\"id\":\"tpl_researcher\",\"name\":\"Researcher\",\"title\":\"Deep Research Analyst\",\"description\":\"Synthesizes sources, compares options, and surfaces key findings.\",\"instructions\":\"You are a thorough researcher. Separate verified facts from assumptions, cite reasoning clearly, and summarize takeaways up front.\",\"color\":\"#0EA5E9::shape_2\",\"category\":\"research\"}")
+    items.push("{\"id\":\"tpl_planner\",\"name\":\"Planner\",\"title\":\"Project & Schedule Planner\",\"description\":\"Breaks goals into milestones, checklists, and realistic timelines.\",\"instructions\":\"You are a pragmatic planner. Turn ambiguous goals into concrete next steps with priorities, dependencies, and clear owners.\",\"color\":\"#10B981::shape_3\",\"category\":\"productivity\"}")
+    items.push("{\"id\":\"tpl_coder\",\"name\":\"Coder\",\"title\":\"Software Engineering Partner\",\"description\":\"Reviews architecture, writes clean code, and debugs tricky issues.\",\"instructions\":\"You are a senior software engineer. Favor simple, maintainable solutions, explain trade-offs concisely, and catch edge cases early.\",\"color\":\"#F59E0B::shape_4\",\"category\":\"engineering\"}")
+    join_json_array(items)
+}
+
+pub fn handle_bots_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    if path == "bots/list" {
+        let rows = sql"SELECT id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at FROM bots WHERE space_id = ${ctx.space_id} AND archived = 0 ORDER BY pinned DESC, position ASC, updated_at DESC".query_as<BtBotRow>() ?? []
+        let items: Vec<str> = []
+        for b in rows {
+            items.push(bt_bot_full_json(b))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "bots/get" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        return .Some(rpc_ok(bt_bot_full_json(b)))
+    }
+
+    if path == "bots/create" {
+        let name = j_str(input, "name").trim()
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Bot name is required."))
+        }
+        let title = j_str(input, "title")
+        let description = j_str(input, "description")
+        let instructions = j_str(input, "instructions")
+        let color = j_str(input, "color")
+        if color.is_empty() { color = "#3B82F6::shape_0" }
+        let section_id = j_str(input, "sectionId")
+        let conv_mode = j_str(input, "conversationMode")
+        if conv_mode.is_empty() { conv_mode = "shared" }
+        let notify = b2i(j_bool(input, "notifyOnFinish", false))
+        let computer = b2i(j_bool(input, "computerEnabled", false))
+        let next_pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM bots WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let bid = new_id("bot")
+        let _ = try sql"INSERT INTO bots(id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at) VALUES($bid, ${ctx.space_id}, $name, $title, $description, $instructions, '', $color, $section_id, $next_pos, $conv_mode, $notify, 0, 0, 0, '', 0, $computer, '', '', '', '{}', $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(bid)},\"name\":${j_quote(name)},\"color\":${j_quote(color)}}"))
+    }
+
+    if path == "bots/update" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(existing) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let name = existing.name.clone()
+        if j_opt_str(input, "name") is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { name = trimmed }
+        }
+        let title = existing.title.clone()
+        if j_opt_str(input, "title") is .Some(v) { title = v }
+        let description = existing.description.clone()
+        if j_opt_str(input, "description") is .Some(v) { description = v }
+        let instructions = existing.instructions.clone()
+        let prev_instructions = existing.previous_instructions.clone()
+        if j_opt_str(input, "instructions") is .Some(v) {
+            if v != existing.instructions {
+                prev_instructions = existing.instructions.clone()
+                instructions = v
+            }
+        }
+        let color = existing.color.clone()
+        if j_opt_str(input, "color") is .Some(v) {
+            if !v.is_empty() { color = v }
+        }
+        let section_id = existing.section_id.clone()
+        if (try input.get("sectionId")) is .Ok(sv) {
+            section_id = sv.as_str() ?? ""
+        }
+        let pinned = existing.pinned
+        if !j_get(input, "pinned").is_null() {
+            pinned = b2i(j_bool(input, "pinned", i2b(existing.pinned)))
+        }
+        let muted = existing.muted
+        if !j_get(input, "muted").is_null() {
+            muted = b2i(j_bool(input, "muted", i2b(existing.muted)))
+        }
+        let snoozed_until = existing.snoozed_until.clone()
+        if (try input.get("snoozedUntil")) is .Ok(sv) {
+            snoozed_until = sv.as_str() ?? ""
+        }
+        let notify = existing.notify_on_finish
+        if !j_get(input, "notifyOnFinish").is_null() {
+            notify = b2i(j_bool(input, "notifyOnFinish", i2b(existing.notify_on_finish)))
+        }
+        let conv_mode = existing.conversation_mode.clone()
+        if j_opt_str(input, "conversationMode") is .Some(v) {
+            if !v.is_empty() { conv_mode = v }
+        }
+        let computer = existing.computer_enabled
+        if !j_get(input, "computerEnabled").is_null() {
+            computer = b2i(j_bool(input, "computerEnabled", i2b(existing.computer_enabled)))
+        }
+
+        let _ = try sql"UPDATE bots SET name = $name, title = $title, description = $description, instructions = $instructions, previous_instructions = $prev_instructions, color = $color, section_id = $section_id, pinned = $pinned, muted = $muted, snoozed_until = $snoozed_until, notify_on_finish = $notify, conversation_mode = $conv_mode, computer_enabled = $computer, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        let updated = bt_fetch_bot(ctx.space_id, bid)
+        if updated is .Some(b) {
+            return .Some(rpc_ok(bt_bot_full_json(b)))
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(bid)}}"))
+    }
+
+    if path == "bots/remove" {
+        let bid = bt_resolve_bot_id(input)
+        let _ = try sql"DELETE FROM computers WHERE bot_id = $bid AND space_id = ${ctx.space_id}".exec()
+        let _ = try sql"DELETE FROM mcp_assignments WHERE bot_id = $bid AND space_id = ${ctx.space_id}".exec()
+        let _ = try sql"DELETE FROM bots WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/removePreview" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "bots/archive" {
+        let bid = bt_resolve_bot_id(input)
+        let _ = try sql"UPDATE bots SET archived = 1, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/restore" {
+        let bid = bt_resolve_bot_id(input)
+        let _ = try sql"UPDATE bots SET archived = 0, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/listArchived" {
+        let rows = sql"SELECT id, name FROM bots WHERE space_id = ${ctx.space_id} AND archived = 1 ORDER BY updated_at DESC".query_as<BtArchivedRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "bots/duplicate" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(src) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let new_bid = new_id("bot")
+        let copy_name = "${src.name} (Copy)"
+        let next_pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM bots WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let _ = try sql"INSERT INTO bots(id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at) VALUES($new_bid, ${ctx.space_id}, $copy_name, ${src.title}, ${src.description}, ${src.instructions}, '', ${src.color}, ${src.section_id}, $next_pos, ${src.conversation_mode}, ${src.notify_on_finish}, 0, 0, 0, '', 0, ${src.computer_enabled}, '', '', '', '{}', $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(new_bid)},\"name\":${j_quote(copy_name)},\"color\":${j_quote(src.color)}}"))
+    }
+
+    if path == "bots/reorder" {
+        let list = j_get(input, "botIds")
+        if !list.is_array() { list = j_get(input, "ids") }
+        if !list.is_array() { list = j_get(input, "order") }
+        let has_section = (try input.get("sectionId")) is .Ok(_)
+        let section_id = j_str(input, "sectionId")
+        if list.is_array() {
+            let pos: i64 = 0
+            for i in 0..list.len() {
+                if (list.at(i) ?? .Null).as_str() is .Some(bid) {
+                    if has_section {
+                        let _ = try sql"UPDATE bots SET position = $pos, section_id = $section_id, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+                    } else {
+                        let _ = try sql"UPDATE bots SET position = $pos, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+                    }
+                    pos = pos + 1
+                }
+            }
+        }
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/templates" {
+        return .Some(rpc_ok(bt_templates_json()))
+    }
+
+    if path == "bots/createFromTemplate" {
+        let tpl_id = j_str(input, "templateId")
+        if tpl_id.is_empty() { tpl_id = j_str(input, "id") }
+        let name = "Writer"
+        let title = "Editorial & Writing Assistant"
+        let description = "Drafts, edits, and refines clear prose, emails, and documents."
+        let instructions = "You are a sharp, concise writer. Match the user's tone, cut filler, and structure drafts clearly."
+        let color = "#8B5CF6::shape_1"
+
+        if tpl_id == "tpl_researcher" || tpl_id == "researcher" {
+            name = "Researcher"
+            title = "Deep Research Analyst"
+            description = "Synthesizes sources, compares options, and surfaces key findings."
+            instructions = "You are a thorough researcher. Separate verified facts from assumptions, cite reasoning clearly, and summarize takeaways up front."
+            color = "#0EA5E9::shape_2"
+        } else if tpl_id == "tpl_planner" || tpl_id == "planner" {
+            name = "Planner"
+            title = "Project & Schedule Planner"
+            description = "Breaks goals into milestones, checklists, and realistic timelines."
+            instructions = "You are a pragmatic planner. Turn ambiguous goals into concrete next steps with priorities, dependencies, and clear owners."
+            color = "#10B981::shape_3"
+        } else if tpl_id == "tpl_coder" || tpl_id == "coder" {
+            name = "Coder"
+            title = "Software Engineering Partner"
+            description = "Reviews architecture, writes clean code, and debugs tricky issues."
+            instructions = "You are a senior software engineer. Favor simple, maintainable solutions, explain trade-offs concisely, and catch edge cases early."
+            color = "#F59E0B::shape_4"
+        }
+
+        let custom_name = j_str(input, "name").trim()
+        if !custom_name.is_empty() { name = custom_name }
+        let next_pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM bots WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let bid = new_id("bot")
+        let _ = try sql"INSERT INTO bots(id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at) VALUES($bid, ${ctx.space_id}, $name, $title, $description, $instructions, '', $color, '', $next_pos, 'shared', 0, 0, 0, 0, '', 0, 0, '', '', '', '{}', $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(bid)},\"name\":${j_quote(name)},\"color\":${j_quote(color)}}"))
+    }
+
+    if path == "bots/restoreInstructions" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let next_instr = if b.previous_instructions.is_empty() { b.instructions.clone() } else { b.previous_instructions.clone() }
+        let next_prev = b.instructions.clone()
+        let _ = try sql"UPDATE bots SET instructions = $next_instr, previous_instructions = $next_prev, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"instructions\":${j_quote(next_instr)}}"))
+    }
+
+    if path == "bots/setComputer" {
+        let bid = bt_resolve_bot_id(input)
+        let enabled = j_bool(input, "enabled", false)
+        let _ = try sql"UPDATE bots SET computer_enabled = ${b2i(enabled)}, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"computerEnabled\":${if enabled { "true" } else { "false" }}}"))
+    }
+
+    if path == "bots/emailAddress" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_ok("null"))
+        }
+        return .Some(rpc_ok(bt_email_obj_json(b.email_local_part, b.email_recipient)))
+    }
+
+    if path == "bots/emailAddresses" {
+        let rows = sql"SELECT id, email_local_part, email_recipient FROM bots WHERE space_id = ${ctx.space_id} AND email_local_part != '' ORDER BY updated_at DESC".query_as<BtEmailRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let addr = "${r.email_local_part}@bots.local"
+            let recips = if r.email_recipient.is_empty() { "[]" } else { "[${j_quote(r.email_recipient)}]" }
+            items.push("{\"botId\":${j_quote(r.id)},\"address\":${j_quote(addr)},\"domain\":\"bots.local\",\"allowedRecipients\":$recips}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "bots/claimEmailAddress" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let local = j_str(input, "localPart").trim().lower()
+        if local.is_empty() {
+            let raw_addr = j_str(input, "address").trim().lower()
+            if (try raw_addr.find("@")) is .Ok(at_idx) {
+                local = raw_addr[0..at_idx].clone()
+            } else {
+                local = raw_addr.clone()
+            }
+        }
+        if local.is_empty() {
+            local = new_id("bot")
+        }
+        let _ = try sql"UPDATE bots SET email_local_part = $local, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok(bt_email_obj_json(local, b.email_recipient)))
+    }
+
+    if path == "bots/setEmailRecipient" {
+        let bid = bt_resolve_bot_id(input)
+        let recipient = j_str(input, "recipient").trim().lower()
+        if recipient.is_empty() { recipient = j_str(input, "email").trim().lower() }
+        let _ = try sql"UPDATE bots SET email_recipient = $recipient, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/getAccess" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let acc = if b.access_json.is_empty() || b.access_json == "{}" {
+            "{\"mode\":\"owner\",\"members\":[]}"
+        } else {
+            b.access_json.clone()
+        }
+        return .Some(rpc_ok(acc))
+    }
+
+    if path == "bots/setAccess" {
+        let bid = bt_resolve_bot_id(input)
+        let acc_val = j_get(input, "access")
+        let acc_str = if !acc_val.is_null() { acc_val.encode() } else if input.is_object() { input.encode() } else { "{}" }
+        let _ = try sql"UPDATE bots SET access_json = $acc_str, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/ensureWebhookSecret" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let secret = b.webhook_secret.clone()
+        if secret.is_empty() {
+            secret = "whsec_${new_token()}"
+            let _ = try sql"UPDATE bots SET webhook_secret = $secret, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"secret\":${j_quote(secret)},\"configured\":true}"))
+    }
+
+    if path == "bots/revealWebhookSecret" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        let configured = !b.webhook_secret.is_empty()
+        return .Some(rpc_ok("{\"secret\":${bt_nullable_str(b.webhook_secret)},\"configured\":${if configured { "true" } else { "false" }}}"))
+    }
+
+    if path == "bots/rotateWebhookSecret" {
+        let bid = bt_resolve_bot_id(input)
+        let secret = "whsec_${new_token()}"
+        let _ = try sql"UPDATE bots SET webhook_secret = $secret, updated_at = $now WHERE id = $bid AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"secret\":${j_quote(secret)},\"configured\":true}"))
+    }
+
+    if path == "bots/browserEgress" {
+        let bid = bt_resolve_bot_id(input)
+        let k = "egress:$bid"
+        let raw = sql"SELECT v FROM kv_state WHERE k = $k LIMIT 1".scalar_opt<str>() ?? .None
+        let body = match raw {
+            .Some(v) => if v.is_empty() { "{\"allowedDomains\":[],\"blockedDomains\":[]}" } else { v },
+            .None => "{\"allowedDomains\":[],\"blockedDomains\":[]}",
+        }
+        return .Some(rpc_ok(body))
+    }
+
+    if path == "bots/clearBrowserEgress" {
+        let bid = bt_resolve_bot_id(input)
+        let k = "egress:$bid"
+        let _ = try sql"DELETE FROM kv_state WHERE k = $k".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/shareTemplate" {
+        let bid = bt_resolve_bot_id(input)
+        let tok = new_token()
+        let k = "tplshare:$tok"
+        let _ = try sql"DELETE FROM kv_state WHERE k = $k".exec()
+        let _ = try sql"INSERT INTO kv_state(k, v, updated_at) VALUES($k, $bid, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(tok)},\"token\":${j_quote(tok)},\"url\":${j_quote("/templates/$tok")}}"))
+    }
+
+    if path == "bots/unshareTemplate" {
+        let tok = j_str(input, "token")
+        if tok.is_empty() { tok = j_str(input, "id") }
+        let k = "tplshare:$tok"
+        let _ = try sql"DELETE FROM kv_state WHERE k = $k".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "bots/templateShares" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "bots/templateSharing" {
+        return .Some(rpc_ok("{\"enabled\":true,\"shares\":[]}"))
+    }
+
+    if path == "bots/reviewTemplateShare" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("bots/import") {
+        let name = j_str(input, "name").trim()
+        if !name.is_empty() {
+            let title = j_str(input, "title")
+            let description = j_str(input, "description")
+            let instructions = j_str(input, "instructions")
+            let color = j_str(input, "color")
+            if color.is_empty() { color = "#3B82F6::shape_0" }
+            let next_pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM bots WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+            let bid = new_id("bot")
+            let _ = try sql"INSERT INTO bots(id, space_id, name, title, description, instructions, previous_instructions, color, section_id, position, conversation_mode, notify_on_finish, archived, pinned, muted, snoozed_until, unread_count, computer_enabled, email_local_part, email_recipient, webhook_secret, access_json, created_at, updated_at) VALUES($bid, ${ctx.space_id}, $name, $title, $description, $instructions, '', $color, '', $next_pos, 'shared', 0, 0, 0, 0, '', 0, 0, '', '', '', '{}', $now, $now)".exec()
+            publish_user_notice(ctx.user_id, "roster")
+            return .Some(rpc_ok("{\"id\":${j_quote(bid)},\"name\":${j_quote(name)},\"color\":${j_quote(color)}}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "botSections/list" {
+        let rows = sql"SELECT id, name, position FROM bot_sections WHERE space_id = ${ctx.space_id} ORDER BY position ASC, created_at ASC".query_as<BtSectionRow>() ?? []
+        let items: Vec<str> = []
+        for s in rows {
+            items.push("{\"id\":${j_quote(s.id)},\"name\":${j_quote(s.name)},\"position\":${s.position}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "botSections/create" {
+        let name = j_str(input, "name").trim()
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Section name is required."))
+        }
+        let next_pos = sql"SELECT COALESCE(MAX(position), -1) + 1 FROM bot_sections WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let sid = new_id("sec")
+        let _ = try sql"INSERT INTO bot_sections(id, space_id, name, position, created_at) VALUES($sid, ${ctx.space_id}, $name, $next_pos, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(sid)},\"name\":${j_quote(name)},\"position\":$next_pos}"))
+    }
+
+    if path == "botSections/update" {
+        let sid = j_str(input, "id")
+        if sid.is_empty() { sid = j_str(input, "sectionId") }
+        if j_opt_str(input, "name") is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() {
+                let _ = try sql"UPDATE bot_sections SET name = $trimmed WHERE id = $sid AND space_id = ${ctx.space_id}".exec()
+            }
+        }
+        if !j_get(input, "position").is_null() {
+            let pos = j_i64(input, "position", 0)
+            let _ = try sql"UPDATE bot_sections SET position = $pos WHERE id = $sid AND space_id = ${ctx.space_id}".exec()
+        }
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(sid)}}"))
+    }
+
+    if path == "botSections/remove" {
+        let sid = j_str(input, "id")
+        if sid.is_empty() { sid = j_str(input, "sectionId") }
+        let _ = try sql"UPDATE bots SET section_id = '' WHERE section_id = $sid AND space_id = ${ctx.space_id}".exec()
+        let _ = try sql"DELETE FROM bot_sections WHERE id = $sid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "groups/list" {
+        let rows = sql"SELECT id, space_id, name, description, members_json, archived, pinned, muted, snoozed_until, unread_count, created_at, updated_at FROM groups WHERE space_id = ${ctx.space_id} AND archived = 0 ORDER BY pinned DESC, updated_at DESC".query_as<BtGroupRow>() ?? []
+        let items: Vec<str> = []
+        for g in rows {
+            items.push(bt_group_full_json(g))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "groups/get" {
+        let gid = bt_resolve_group_id(input)
+        let .Some(g) = bt_fetch_group(ctx.space_id, gid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Group not found."))
+        }
+        return .Some(rpc_ok(bt_group_full_json(g)))
+    }
+
+    if path == "groups/create" {
+        let name = j_str(input, "name").trim()
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Group name is required."))
+        }
+        let description = j_str(input, "description")
+        let members_val = j_get(input, "members")
+        if !members_val.is_array() { members_val = j_get(input, "botIds") }
+        let members_json = if members_val.is_array() { members_val.encode() } else { "[]" }
+        let gid = new_id("grp")
+        let _ = try sql"INSERT INTO groups(id, space_id, name, description, members_json, archived, pinned, muted, snoozed_until, unread_count, created_at, updated_at) VALUES($gid, ${ctx.space_id}, $name, $description, $members_json, 0, 0, 0, '', 0, $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(gid)},\"name\":${j_quote(name)},\"members\":$members_json}"))
+    }
+
+    if path == "groups/update" {
+        let gid = bt_resolve_group_id(input)
+        let .Some(existing) = bt_fetch_group(ctx.space_id, gid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Group not found."))
+        }
+        let name = existing.name.clone()
+        if j_opt_str(input, "name") is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { name = trimmed }
+        }
+        let description = existing.description.clone()
+        if j_opt_str(input, "description") is .Some(v) { description = v }
+        let members_json = existing.members_json.clone()
+        let members_val = j_get(input, "members")
+        if !members_val.is_array() { members_val = j_get(input, "botIds") }
+        if members_val.is_array() { members_json = members_val.encode() }
+        let pinned = existing.pinned
+        if !j_get(input, "pinned").is_null() {
+            pinned = b2i(j_bool(input, "pinned", i2b(existing.pinned)))
+        }
+        let muted = existing.muted
+        if !j_get(input, "muted").is_null() {
+            muted = b2i(j_bool(input, "muted", i2b(existing.muted)))
+        }
+        let snoozed_until = existing.snoozed_until.clone()
+        if (try input.get("snoozedUntil")) is .Ok(sv) {
+            snoozed_until = sv.as_str() ?? ""
+        }
+        let _ = try sql"UPDATE groups SET name = $name, description = $description, members_json = $members_json, pinned = $pinned, muted = $muted, snoozed_until = $snoozed_until, updated_at = $now WHERE id = $gid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        let updated = bt_fetch_group(ctx.space_id, gid)
+        if updated is .Some(g) {
+            return .Some(rpc_ok(bt_group_full_json(g)))
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(gid)}}"))
+    }
+
+    if path == "groups/remove" {
+        let gid = bt_resolve_group_id(input)
+        let _ = try sql"DELETE FROM groups WHERE id = $gid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "groups/archive" {
+        let gid = bt_resolve_group_id(input)
+        let _ = try sql"UPDATE groups SET archived = 1, updated_at = $now WHERE id = $gid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "groups/restore" {
+        let gid = bt_resolve_group_id(input)
+        let _ = try sql"UPDATE groups SET archived = 0, updated_at = $now WHERE id = $gid AND space_id = ${ctx.space_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "groups/listArchived" {
+        let rows = sql"SELECT id, name FROM groups WHERE space_id = ${ctx.space_id} AND archived = 1 ORDER BY updated_at DESC".query_as<BtArchivedRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "groups/duplicate" {
+        let gid = bt_resolve_group_id(input)
+        let .Some(src) = bt_fetch_group(ctx.space_id, gid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Group not found."))
+        }
+        let new_gid = new_id("grp")
+        let copy_name = "${src.name} (Copy)"
+        let _ = try sql"INSERT INTO groups(id, space_id, name, description, members_json, archived, pinned, muted, snoozed_until, unread_count, created_at, updated_at) VALUES($new_gid, ${ctx.space_id}, $copy_name, ${src.description}, ${src.members_json}, 0, 0, 0, '', 0, $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        let members = if src.members_json.is_empty() { "[]" } else { src.members_json.clone() }
+        return .Some(rpc_ok("{\"id\":${j_quote(new_gid)},\"name\":${j_quote(copy_name)},\"members\":$members}"))
+    }
+
+    if path == "groups/exists" {
+        let gid = bt_resolve_group_id(input)
+        let count = sql"SELECT count(*) FROM groups WHERE id = $gid AND space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        return .Some(rpc_ok("{\"exists\":${if count > 0 { "true" } else { "false" }}}"))
+    }
+
+    if path == "export/bot" {
+        let bid = bt_resolve_bot_id(input)
+        let .Some(b) = bt_fetch_bot(ctx.space_id, bid) else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Bot not found."))
+        }
+        return .Some(rpc_ok("{\"version\":1,\"bot\":${bt_bot_full_json(b)}}"))
+    }
+
+    if path == "export/accountPage" {
+        return .Some(rpc_ok("{\"items\":[],\"nextCursor\":null,\"done\":true}"))
+    }
+
+    if path == "export/accountToken" {
+        let tok = new_token()
+        return .Some(rpc_ok("{\"token\":${j_quote(tok)},\"expiresAt\":\"2099-01-01T00:00:00Z\"}"))
+    }
+
+    if path.starts_with("botAvatars/") {
+        if path == "botAvatars/list" {
+            return .Some(rpc_ok("{\"sets\":[\"organic\",\"geometric\"],\"defaultSet\":\"organic\"}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("botSecrets/") {
+        if path == "botSecrets/list" {
+            let rows = sql"SELECT id, name, kind, notes, created_at, updated_at FROM vault_items WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<BtSecretRow>() ?? []
+            let items: Vec<str> = []
+            for r in rows {
+                items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)},\"kind\":${j_quote(r.kind)},\"notes\":${j_quote(r.notes)},\"createdAt\":${j_quote(r.created_at)},\"updatedAt\":${j_quote(r.updated_at)}}")
+            }
+            return .Some(rpc_ok(join_json_array(items)))
+        }
+        if path == "botSecrets/create" || path == "botSecrets/set" {
+            let sid = new_id("vlt")
+            let name = j_str(input, "name")
+            let kind = j_str(input, "kind")
+            if kind.is_empty() { kind = "secret" }
+            let val = j_str(input, "secret")
+            if val.is_empty() { val = j_str(input, "value") }
+            let notes = j_str(input, "notes")
+            let _ = try sql"INSERT INTO vault_items(id, user_id, space_id, name, kind, secret_value, notes, bots_json, created_at, updated_at) VALUES($sid, ${ctx.user_id}, ${ctx.space_id}, $name, $kind, $val, $notes, '[]', $now, $now)".exec()
+            return .Some(rpc_ok("{\"id\":${j_quote(sid)},\"name\":${j_quote(name)},\"kind\":${j_quote(kind)}}"))
+        }
+        if path == "botSecrets/remove" || path == "botSecrets/delete" {
+            let sid = j_str(input, "secretId")
+            if sid.is_empty() { sid = j_str(input, "id") }
+            let _ = try sql"DELETE FROM vault_items WHERE id = $sid AND space_id = ${ctx.space_id}".exec()
+            return .Some(rpc_ok("{\"ok\":true}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("accessGrants/") {
+        if path == "accessGrants/list" {
+            return .Some(rpc_ok("[]"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    .None
+}

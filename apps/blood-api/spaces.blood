@@ -1,0 +1,702 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct SpSpaceRow {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub owner_user_id: str,
+    pub org_id: str,
+    pub settings_json: str,
+    pub policy_json: str,
+}
+
+@derive(sql.Row)
+priv struct SpBotRow {
+    pub id: str,
+    pub name: str,
+    pub color: str,
+    pub section_id: str,
+    pub pinned: i64,
+    pub unread_count: i64,
+    pub muted: i64,
+    pub snoozed_until: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpGroupRow {
+    pub id: str,
+    pub name: str,
+    pub members_json: str,
+    pub pinned: i64,
+    pub unread_count: i64,
+    pub muted: i64,
+    pub snoozed_until: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpSectionRow {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct SpMemberRow {
+    pub id: str,
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+    pub role: str,
+    pub enrollment: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpInviteRow {
+    pub id: str,
+    pub space_id: str,
+    pub email: str,
+    pub role: str,
+    pub token: str,
+    pub status: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpUserLookupRow {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct SpOrgRow {
+    pub id: str,
+    pub name: str,
+    pub role: str,
+}
+
+@derive(sql.Row)
+priv struct SpOrgMemberRow {
+    pub id: str,
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+    pub role: str,
+    pub budget_cents: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpOrgInviteRow {
+    pub id: str,
+    pub org_id: str,
+    pub email: str,
+    pub role: str,
+    pub token: str,
+    pub status: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpVaultRow {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub notes: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpDashboardRow {
+    pub title: str,
+    pub bot_name: str,
+    pub group_id: str,
+    pub bot_id: str,
+}
+
+@derive(sql.Row)
+priv struct SpRunRow {
+    pub id: str,
+    pub bot_id: str,
+    pub thread_id: str,
+    pub status: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SpUsageBreakdownRow {
+    pub bot_id: str,
+    pub run_count: i64,
+}
+
+priv fn sp_nullable_str(s: str) -> str {
+    if s.is_empty() { "null" } else { j_quote(s) }
+}
+
+priv fn sp_resolve_space_id(ctx: AuthCtx, input: std.json.Value) -> str {
+    let sid = j_str(input, "spaceId")
+    if !sid.is_empty() { return sid }
+    let id = j_str(input, "id")
+    if !id.is_empty() { return id }
+    ctx.space_id.clone()
+}
+
+priv fn sp_resolve_org_id(input: std.json.Value) -> str {
+    let oid = j_str(input, "organizationId")
+    if !oid.is_empty() { return oid }
+    let oid2 = j_str(input, "orgId")
+    if !oid2.is_empty() { return oid2 }
+    j_str(input, "id")
+}
+
+priv fn sp_build_bots_json(space_id: str) -> str needs { sql.Db } {
+    let rows = sql"SELECT id, name, color, section_id, pinned, unread_count, muted, snoozed_until, updated_at FROM bots WHERE space_id = $space_id AND archived = 0 ORDER BY pinned DESC, position ASC, updated_at DESC".query_as<SpBotRow>() ?? []
+    let items: Vec<str> = []
+    for b in rows {
+        let preview_opt = sql"SELECT m.text FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.bot_id = ${b.id} AND t.space_id = $space_id ORDER BY m.created_at DESC, m.seq DESC LIMIT 1".scalar_opt<str>() ?? .None
+        let preview = match preview_opt {
+            .Some(t) => sp_nullable_str(t),
+            .None => "null",
+        }
+        items.push("{\"id\":${j_quote(b.id)},\"name\":${j_quote(b.name)},\"color\":${j_quote(b.color)},\"avatarSet\":\"organic\",\"pinned\":${if i2b(b.pinned) { "true" } else { "false" }},\"unread\":${b.unread_count},\"muted\":${if i2b(b.muted) { "true" } else { "false" }},\"snoozedUntil\":${sp_nullable_str(b.snoozed_until)},\"sectionId\":${sp_nullable_str(b.section_id)},\"preview\":$preview,\"updatedAt\":${j_quote(b.updated_at)},\"archivedAt\":null,\"access\":\"owner\",\"incomingCall\":null}")
+    }
+    join_json_array(items)
+}
+
+priv fn sp_build_groups_json(space_id: str) -> str needs { sql.Db } {
+    let rows = sql"SELECT id, name, members_json, pinned, unread_count, muted, snoozed_until, updated_at FROM groups WHERE space_id = $space_id AND archived = 0 ORDER BY pinned DESC, updated_at DESC".query_as<SpGroupRow>() ?? []
+    let items: Vec<str> = []
+    for g in rows {
+        let preview_opt = sql"SELECT m.text FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.group_id = ${g.id} AND t.space_id = $space_id ORDER BY m.created_at DESC, m.seq DESC LIMIT 1".scalar_opt<str>() ?? .None
+        let preview = match preview_opt {
+            .Some(t) => sp_nullable_str(t),
+            .None => "null",
+        }
+        let members = if g.members_json.is_empty() { "[]" } else { g.members_json.clone() }
+        items.push("{\"id\":${j_quote(g.id)},\"name\":${j_quote(g.name)},\"members\":$members,\"pinned\":${if i2b(g.pinned) { "true" } else { "false" }},\"unread\":${g.unread_count},\"muted\":${if i2b(g.muted) { "true" } else { "false" }},\"snoozedUntil\":${sp_nullable_str(g.snoozed_until)},\"sectionId\":null,\"preview\":$preview,\"updatedAt\":${j_quote(g.updated_at)}}")
+    }
+    join_json_array(items)
+}
+
+priv fn sp_build_sections_json(space_id: str) -> str needs { sql.Db } {
+    let rows = sql"SELECT id, name FROM bot_sections WHERE space_id = $space_id ORDER BY position ASC, created_at ASC".query_as<SpSectionRow>() ?? []
+    let items: Vec<str> = []
+    for s in rows {
+        items.push("{\"id\":${j_quote(s.id)},\"name\":${j_quote(s.name)}}")
+    }
+    join_json_array(items)
+}
+
+pub fn handle_spaces_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    if path == "spaces/list" {
+        let rows = sql"SELECT s.id, s.name, s.kind, s.owner_user_id, s.org_id, s.settings_json, s.policy_json FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ${ctx.user_id} ORDER BY s.created_at ASC".query_as<SpSpaceRow>() ?? []
+        let spaces_json: Vec<str> = []
+        let current_id = ctx.space_id.clone()
+        let current_bots = "[]"
+        let current_groups = "[]"
+        let found_current = false
+
+        for s in rows {
+            let bots_j = sp_build_bots_json(s.id)
+            let groups_j = sp_build_groups_json(s.id)
+            let sections_j = sp_build_sections_json(s.id)
+            let shared = s.kind != "personal"
+            let can_delete = shared && s.owner_user_id == ctx.user_id
+            let can_rename = s.owner_user_id == ctx.user_id
+            if s.id == ctx.space_id || (!found_current && current_id.is_empty()) {
+                current_id = s.id.clone()
+                current_bots = bots_j.clone()
+                current_groups = groups_j.clone()
+                found_current = true
+            } else if !found_current {
+                current_id = s.id.clone()
+                current_bots = bots_j.clone()
+                current_groups = groups_j.clone()
+            }
+            spaces_json.push("{\"id\":${j_quote(s.id)},\"name\":${j_quote(s.name)},\"shared\":${if shared { "true" } else { "false" }},\"bots\":$bots_j,\"groups\":$groups_j,\"botSections\":$sections_j,\"canDelete\":${if can_delete { "true" } else { "false" }},\"canRename\":${if can_rename { "true" } else { "false" }}}")
+        }
+
+        let body = "{\"current\":{\"id\":${j_quote(current_id)},\"bots\":$current_bots,\"groups\":$current_groups},\"spaces\":${join_json_array(spaces_json)}}"
+        return .Some(rpc_ok(body))
+    }
+
+    if path == "spaces/create" {
+        let name = j_str(input, "name").trim()
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Space name is required."))
+        }
+        let kind = j_str(input, "kind")
+        if kind.is_empty() { kind = "shared" }
+        let org_id = j_str(input, "orgId")
+        let sp_id = new_id("spc")
+        let mem_id = new_id("smem")
+        let _ = try sql"INSERT INTO spaces(id, name, kind, owner_user_id, org_id, settings_json, policy_json, created_at) VALUES($sp_id, $name, $kind, ${ctx.user_id}, $org_id, '{}', '{}', $now)".exec()
+        let _ = try sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES($mem_id, $sp_id, ${ctx.user_id}, ${ctx.email}, ${ctx.name}, 'owner', 'active', $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(sp_id)},\"name\":${j_quote(name)},\"shared\":${if kind != "personal" { "true" } else { "false" }}}"))
+    }
+
+    if path == "spaces/rename" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let name = j_str(input, "name").trim()
+        if sid.is_empty() || name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Space id and name are required."))
+        }
+        let _ = try sql"UPDATE spaces SET name = $name WHERE id = $sid".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(sid)},\"name\":${j_quote(name)}}"))
+    }
+
+    if path == "spaces/remove" {
+        let sid = sp_resolve_space_id(ctx, input)
+        if sid.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Space id is required."))
+        }
+        let kind = sql"SELECT kind FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        if kind is .Some(k) {
+            if k == "personal" {
+                return .Some(rpc_err(400u16, "CANNOT_DELETE_PERSONAL", "Personal space cannot be removed."))
+            }
+        }
+        let _ = try sql"DELETE FROM space_invites WHERE space_id = $sid".exec()
+        let _ = try sql"DELETE FROM space_members WHERE space_id = $sid".exec()
+        let _ = try sql"DELETE FROM bot_sections WHERE space_id = $sid".exec()
+        let _ = try sql"DELETE FROM bots WHERE space_id = $sid".exec()
+        let _ = try sql"DELETE FROM groups WHERE space_id = $sid".exec()
+        let _ = try sql"DELETE FROM spaces WHERE id = $sid".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "spaces/members/list" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let members = sql"SELECT id, user_id, email, name, role, enrollment, created_at FROM space_members WHERE space_id = $sid ORDER BY created_at ASC".query_as<SpMemberRow>() ?? []
+        let m_items: Vec<str> = []
+        for m in members {
+            m_items.push("{\"id\":${j_quote(m.id)},\"userId\":${j_quote(m.user_id)},\"email\":${j_quote(m.email)},\"name\":${j_quote(m.name)},\"role\":${j_quote(m.role)},\"enrollment\":${j_quote(m.enrollment)},\"createdAt\":${j_quote(m.created_at)}}")
+        }
+        let invites = sql"SELECT id, space_id, email, role, token, status, created_at FROM space_invites WHERE space_id = $sid AND status = 'pending' ORDER BY created_at DESC".query_as<SpInviteRow>() ?? []
+        let i_items: Vec<str> = []
+        for inv in invites {
+            i_items.push("{\"id\":${j_quote(inv.id)},\"email\":${j_quote(inv.email)},\"role\":${j_quote(inv.role)},\"token\":${j_quote(inv.token)},\"status\":${j_quote(inv.status)},\"createdAt\":${j_quote(inv.created_at)}}")
+        }
+        return .Some(rpc_ok("{\"members\":${join_json_array(m_items)},\"invites\":${join_json_array(i_items)}}"))
+    }
+
+    if path == "spaces/members/add" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let email = j_str(input, "email").trim().lower()
+        let role = j_str(input, "role")
+        if role.is_empty() { role = "member" }
+        if email.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Member email is required."))
+        }
+        let uid = j_str(input, "userId")
+        let name = j_str(input, "name")
+        let found_user = sql"SELECT id, name FROM users WHERE email = $email LIMIT 1".query_opt<SpUserLookupRow>() ?? .None
+        if found_user is .Some(u) {
+            if uid.is_empty() { uid = u.id }
+            if name.is_empty() { name = u.name }
+        }
+        if name.is_empty() { name = email.clone() }
+        let mem_id = new_id("smem")
+        let _ = try sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES($mem_id, $sid, $uid, $email, $name, $role, 'active', $now)".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"id\":${j_quote(mem_id)},\"userId\":${j_quote(uid)},\"email\":${j_quote(email)},\"name\":${j_quote(name)},\"role\":${j_quote(role)}}"))
+    }
+
+    if path == "spaces/members/remove" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let mid = j_str(input, "memberId")
+        let uid = j_str(input, "userId")
+        if !mid.is_empty() {
+            let _ = try sql"DELETE FROM space_members WHERE id = $mid AND space_id = $sid".exec()
+        } else if !uid.is_empty() {
+            let _ = try sql"DELETE FROM space_members WHERE user_id = $uid AND space_id = $sid".exec()
+        }
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "spaces/members/leave" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let _ = try sql"DELETE FROM space_members WHERE space_id = $sid AND user_id = ${ctx.user_id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "spaces/members/setEnrollment" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let enrollment = j_str(input, "enrollment")
+        if enrollment.is_empty() { enrollment = "active" }
+        let mid = j_str(input, "memberId")
+        let uid = j_str(input, "userId")
+        if !mid.is_empty() {
+            let _ = try sql"UPDATE space_members SET enrollment = $enrollment WHERE id = $mid AND space_id = $sid".exec()
+        } else if !uid.is_empty() {
+            let _ = try sql"UPDATE space_members SET enrollment = $enrollment WHERE user_id = $uid AND space_id = $sid".exec()
+        } else {
+            let _ = try sql"UPDATE space_members SET enrollment = $enrollment WHERE user_id = ${ctx.user_id} AND space_id = $sid".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"enrollment\":${j_quote(enrollment)}}"))
+    }
+
+    if path == "spaces/invites/create" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let email = j_str(input, "email").trim().lower()
+        let role = j_str(input, "role")
+        if role.is_empty() { role = "member" }
+        let inv_id = new_id("sinv")
+        let tok = new_token()
+        let _ = try sql"INSERT INTO space_invites(id, space_id, email, role, token, status, created_at) VALUES($inv_id, $sid, $email, $role, $tok, 'pending', $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(inv_id)},\"spaceId\":${j_quote(sid)},\"email\":${j_quote(email)},\"role\":${j_quote(role)},\"token\":${j_quote(tok)},\"status\":\"pending\"}"))
+    }
+
+    if path == "spaces/invites/cancel" {
+        let inv_id = j_str(input, "inviteId")
+        if inv_id.is_empty() { inv_id = j_str(input, "id") }
+        let _ = try sql"DELETE FROM space_invites WHERE id = $inv_id".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "spaces/invites/accept" {
+        let tok = j_str(input, "token")
+        let inv_id = j_str(input, "inviteId")
+        if inv_id.is_empty() { inv_id = j_str(input, "id") }
+        let found = if !tok.is_empty() {
+            sql"SELECT id, space_id, email, role, token, status, created_at FROM space_invites WHERE token = $tok LIMIT 1".query_opt<SpInviteRow>() ?? .None
+        } else {
+            sql"SELECT id, space_id, email, role, token, status, created_at FROM space_invites WHERE id = $inv_id LIMIT 1".query_opt<SpInviteRow>() ?? .None
+        }
+        let .Some(inv) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Invite not found."))
+        }
+        let exists = sql"SELECT count(*) FROM space_members WHERE space_id = ${inv.space_id} AND user_id = ${ctx.user_id}".scalar<i64>() ?? 0
+        if exists == 0 {
+            let mem_id = new_id("smem")
+            let _ = try sql"INSERT INTO space_members(id, space_id, user_id, email, name, role, enrollment, created_at) VALUES($mem_id, ${inv.space_id}, ${ctx.user_id}, ${ctx.email}, ${ctx.name}, ${inv.role}, 'active', $now)".exec()
+        }
+        let _ = try sql"UPDATE space_invites SET status = 'accepted' WHERE id = ${inv.id}".exec()
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true,\"spaceId\":${j_quote(inv.space_id)}}"))
+    }
+
+    if path == "spaces/invites/preview" {
+        let tok = j_str(input, "token")
+        let inv_id = j_str(input, "inviteId")
+        if inv_id.is_empty() { inv_id = j_str(input, "id") }
+        let found = if !tok.is_empty() {
+            sql"SELECT id, space_id, email, role, token, status, created_at FROM space_invites WHERE token = $tok LIMIT 1".query_opt<SpInviteRow>() ?? .None
+        } else {
+            sql"SELECT id, space_id, email, role, token, status, created_at FROM space_invites WHERE id = $inv_id LIMIT 1".query_opt<SpInviteRow>() ?? .None
+        }
+        let .Some(inv) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Invite not found."))
+        }
+        let sp_name = sql"SELECT name FROM spaces WHERE id = ${inv.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+        let name_str = sp_name ?? "Shared Space"
+        return .Some(rpc_ok("{\"id\":${j_quote(inv.id)},\"spaceId\":${j_quote(inv.space_id)},\"spaceName\":${j_quote(name_str)},\"email\":${j_quote(inv.email)},\"role\":${j_quote(inv.role)},\"status\":${j_quote(inv.status)}}"))
+    }
+
+    if path == "spaceSettings/overrides" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let raw = sql"SELECT settings_json FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        let parsed = std.json.Value.parse(raw ?? "{}") ?? .Null
+        let ov = j_get(parsed, "overrides")
+        let ov_str = if ov.is_object() { ov.encode() } else { "{}" }
+        return .Some(rpc_ok("{\"overrides\":$ov_str}"))
+    }
+
+    if path == "spaceSettings/setOverride" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let raw = sql"SELECT settings_json FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        let parsed = std.json.Value.parse(raw ?? "{}") ?? .Null
+        let browser = j_get(parsed, "browser")
+        let browser_str = if browser.is_object() { browser.encode() } else { "{\"enabled\":false,\"allowedDomains\":[]}" }
+        let ov_in = j_get(input, "overrides")
+        let ov_str = if ov_in.is_object() {
+            ov_in.encode()
+        } else {
+            let key = j_str(input, "key")
+            let val = j_get(input, "value")
+            if !key.is_empty() {
+                "{${j_quote(key)}:${val.encode()}}"
+            } else {
+                let prev_ov = j_get(parsed, "overrides")
+                if prev_ov.is_object() { prev_ov.encode() } else { "{}" }
+            }
+        }
+        let next_settings = "{\"overrides\":$ov_str,\"browser\":$browser_str}"
+        let _ = try sql"UPDATE spaces SET settings_json = $next_settings WHERE id = $sid".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"overrides\":$ov_str}"))
+    }
+
+    if path == "spaceSettings/browser" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let raw = sql"SELECT settings_json FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        let parsed = std.json.Value.parse(raw ?? "{}") ?? .Null
+        let browser = j_get(parsed, "browser")
+        let browser_str = if browser.is_object() { browser.encode() } else { "{\"enabled\":false,\"allowedDomains\":[]}" }
+        return .Some(rpc_ok(browser_str))
+    }
+
+    if path == "spaceSettings/setBrowser" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let raw = sql"SELECT settings_json FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        let parsed = std.json.Value.parse(raw ?? "{}") ?? .Null
+        let ov = j_get(parsed, "overrides")
+        let ov_str = if ov.is_object() { ov.encode() } else { "{}" }
+        let enabled = j_bool(input, "enabled", false)
+        let domains = j_get(input, "allowedDomains")
+        let domains_str = if domains.is_array() { domains.encode() } else { "[]" }
+        let browser_str = "{\"enabled\":${if enabled { "true" } else { "false" }},\"allowedDomains\":$domains_str}"
+        let next_settings = "{\"overrides\":$ov_str,\"browser\":$browser_str}"
+        let _ = try sql"UPDATE spaces SET settings_json = $next_settings WHERE id = $sid".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"browser\":$browser_str}"))
+    }
+
+    if path == "spacePolicy/get" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let raw = sql"SELECT policy_json FROM spaces WHERE id = $sid LIMIT 1".scalar_opt<str>() ?? .None
+        let pol = raw ?? "{}"
+        if pol.is_empty() { pol = "{}" }
+        return .Some(rpc_ok(pol))
+    }
+
+    if path == "spacePolicy/save" {
+        let sid = sp_resolve_space_id(ctx, input)
+        let pol_val = j_get(input, "policy")
+        let pol_str = if !pol_val.is_null() { pol_val.encode() } else if input.is_object() { input.encode() } else { "{}" }
+        let _ = try sql"UPDATE spaces SET policy_json = $pol_str WHERE id = $sid".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"policy\":$pol_str}"))
+    }
+
+    if path == "organizations/list" {
+        let rows = sql"SELECT o.id, o.name, m.role FROM organizations o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ${ctx.user_id} ORDER BY o.created_at ASC".query_as<SpOrgRow>() ?? []
+        let items: Vec<str> = []
+        let active_id = ""
+        for o in rows {
+            if active_id.is_empty() { active_id = o.id.clone() }
+            let can_manage = o.role == "owner" || o.role == "admin"
+            items.push("{\"id\":${j_quote(o.id)},\"name\":${j_quote(o.name)},\"canManage\":${if can_manage { "true" } else { "false" }},\"role\":${j_quote(o.role)}}")
+        }
+        return .Some(rpc_ok("{\"activeOrganizationId\":${sp_nullable_str(active_id)},\"organizations\":${join_json_array(items)}}"))
+    }
+
+    if path == "organizations/create" {
+        let name = j_str(input, "name").trim()
+        if name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Organization name is required."))
+        }
+        let oid = new_id("org")
+        let mid = new_id("omem")
+        let _ = try sql"INSERT INTO organizations(id, name, owner_user_id, policy_json, created_at) VALUES($oid, $name, ${ctx.user_id}, '{}', $now)".exec()
+        let _ = try sql"INSERT INTO org_members(id, org_id, user_id, email, name, role, budget_cents, created_at) VALUES($mid, $oid, ${ctx.user_id}, ${ctx.email}, ${ctx.name}, 'owner', 0, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(oid)},\"name\":${j_quote(name)},\"canManage\":true,\"role\":\"owner\"}"))
+    }
+
+    if path == "organizations/rename" {
+        let oid = sp_resolve_org_id(input)
+        let name = j_str(input, "name").trim()
+        if oid.is_empty() || name.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Organization id and name are required."))
+        }
+        let _ = try sql"UPDATE organizations SET name = $name WHERE id = $oid".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(oid)},\"name\":${j_quote(name)}}"))
+    }
+
+    if path == "organizations/remove" {
+        let oid = sp_resolve_org_id(input)
+        if oid.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "Organization id is required."))
+        }
+        let _ = try sql"DELETE FROM org_invitations WHERE org_id = $oid".exec()
+        let _ = try sql"DELETE FROM org_members WHERE org_id = $oid".exec()
+        let _ = try sql"DELETE FROM organizations WHERE id = $oid".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("organizations/members/") {
+        let oid = sp_resolve_org_id(input)
+        if path == "organizations/members/list" {
+            let rows = sql"SELECT id, user_id, email, name, role, budget_cents, created_at FROM org_members WHERE org_id = $oid ORDER BY created_at ASC".query_as<SpOrgMemberRow>() ?? []
+            let items: Vec<str> = []
+            for m in rows {
+                items.push("{\"id\":${j_quote(m.id)},\"userId\":${j_quote(m.user_id)},\"email\":${j_quote(m.email)},\"name\":${j_quote(m.name)},\"role\":${j_quote(m.role)},\"budgetCents\":${m.budget_cents},\"createdAt\":${j_quote(m.created_at)}}")
+            }
+            return .Some(rpc_ok(join_json_array(items)))
+        }
+        if path == "organizations/members/add" {
+            let email = j_str(input, "email").trim().lower()
+            let name = j_str(input, "name")
+            if name.is_empty() { name = email.clone() }
+            let role = j_str(input, "role")
+            if role.is_empty() { role = "member" }
+            let uid = j_str(input, "userId")
+            let mid = new_id("omem")
+            let _ = try sql"INSERT INTO org_members(id, org_id, user_id, email, name, role, budget_cents, created_at) VALUES($mid, $oid, $uid, $email, $name, $role, 0, $now)".exec()
+            return .Some(rpc_ok("{\"id\":${j_quote(mid)},\"email\":${j_quote(email)},\"role\":${j_quote(role)}}"))
+        }
+        if path == "organizations/members/remove" {
+            let mid = j_str(input, "memberId")
+            if mid.is_empty() { mid = j_str(input, "id") }
+            let _ = try sql"DELETE FROM org_members WHERE id = $mid AND org_id = $oid".exec()
+            return .Some(rpc_ok("{\"ok\":true}"))
+        }
+        if path == "organizations/members/update" || path == "organizations/members/setRole" || path == "organizations/members/setBudget" {
+            let mid = j_str(input, "memberId")
+            if mid.is_empty() { mid = j_str(input, "id") }
+            if j_opt_str(input, "role") is .Some(r) {
+                let _ = try sql"UPDATE org_members SET role = $r WHERE id = $mid AND org_id = $oid".exec()
+            }
+            if !j_get(input, "budgetCents").is_null() {
+                let bc = j_i64(input, "budgetCents", 0)
+                let _ = try sql"UPDATE org_members SET budget_cents = $bc WHERE id = $mid AND org_id = $oid".exec()
+            }
+            return .Some(rpc_ok("{\"ok\":true}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("organizations/invitations/") {
+        let oid = sp_resolve_org_id(input)
+        if path == "organizations/invitations/list" {
+            let rows = sql"SELECT id, org_id, email, role, token, status, created_at FROM org_invitations WHERE org_id = $oid ORDER BY created_at DESC".query_as<SpOrgInviteRow>() ?? []
+            let items: Vec<str> = []
+            for inv in rows {
+                items.push("{\"id\":${j_quote(inv.id)},\"organizationId\":${j_quote(inv.org_id)},\"email\":${j_quote(inv.email)},\"role\":${j_quote(inv.role)},\"token\":${j_quote(inv.token)},\"status\":${j_quote(inv.status)},\"createdAt\":${j_quote(inv.created_at)}}")
+            }
+            return .Some(rpc_ok(join_json_array(items)))
+        }
+        if path == "organizations/invitations/create" {
+            let email = j_str(input, "email").trim().lower()
+            let role = j_str(input, "role")
+            if role.is_empty() { role = "member" }
+            let inv_id = new_id("oinv")
+            let tok = new_token()
+            let _ = try sql"INSERT INTO org_invitations(id, org_id, email, role, token, status, created_at) VALUES($inv_id, $oid, $email, $role, $tok, 'pending', $now)".exec()
+            return .Some(rpc_ok("{\"id\":${j_quote(inv_id)},\"email\":${j_quote(email)},\"role\":${j_quote(role)},\"token\":${j_quote(tok)},\"status\":\"pending\"}"))
+        }
+        if path == "organizations/invitations/cancel" || path == "organizations/invitations/revoke" {
+            let inv_id = j_str(input, "invitationId")
+            if inv_id.is_empty() { inv_id = j_str(input, "id") }
+            let _ = try sql"DELETE FROM org_invitations WHERE id = $inv_id".exec()
+            return .Some(rpc_ok("{\"ok\":true}"))
+        }
+        if path == "organizations/invitations/accept" {
+            let tok = j_str(input, "token")
+            let found = sql"SELECT id, org_id, email, role, token, status, created_at FROM org_invitations WHERE token = $tok LIMIT 1".query_opt<SpOrgInviteRow>() ?? .None
+            if found is .Some(inv) {
+                let mid = new_id("omem")
+                let _ = try sql"INSERT INTO org_members(id, org_id, user_id, email, name, role, budget_cents, created_at) VALUES($mid, ${inv.org_id}, ${ctx.user_id}, ${ctx.email}, ${ctx.name}, ${inv.role}, 0, $now)".exec()
+                let _ = try sql"UPDATE org_invitations SET status = 'accepted' WHERE id = ${inv.id}".exec()
+                return .Some(rpc_ok("{\"ok\":true,\"organizationId\":${j_quote(inv.org_id)}}"))
+            }
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Invitation not found."))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("organizations/vault/") {
+        let oid = sp_resolve_org_id(input)
+        if path == "organizations/vault/list" {
+            let rows = sql"SELECT id, name, kind, notes, created_at, updated_at FROM vault_items WHERE space_id = $oid ORDER BY created_at DESC".query_as<SpVaultRow>() ?? []
+            let items: Vec<str> = []
+            for v in rows {
+                items.push("{\"id\":${j_quote(v.id)},\"name\":${j_quote(v.name)},\"kind\":${j_quote(v.kind)},\"notes\":${j_quote(v.notes)},\"createdAt\":${j_quote(v.created_at)},\"updatedAt\":${j_quote(v.updated_at)}}")
+            }
+            return .Some(rpc_ok(join_json_array(items)))
+        }
+        if path == "organizations/vault/create" || path == "organizations/vault/add" {
+            let vid = new_id("vlt")
+            let name = j_str(input, "name")
+            let kind = j_str(input, "kind")
+            if kind.is_empty() { kind = "secret" }
+            let secret_val = j_str(input, "secret")
+            let notes = j_str(input, "notes")
+            let _ = try sql"INSERT INTO vault_items(id, user_id, space_id, name, kind, secret_value, notes, bots_json, created_at, updated_at) VALUES($vid, ${ctx.user_id}, $oid, $name, $kind, $secret_val, $notes, '[]', $now, $now)".exec()
+            return .Some(rpc_ok("{\"id\":${j_quote(vid)},\"name\":${j_quote(name)},\"kind\":${j_quote(kind)}}"))
+        }
+        if path == "organizations/vault/remove" || path == "organizations/vault/delete" {
+            let vid = j_str(input, "itemId")
+            if vid.is_empty() { vid = j_str(input, "id") }
+            let _ = try sql"DELETE FROM vault_items WHERE id = $vid".exec()
+            return .Some(rpc_ok("{\"ok\":true}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "organizations/setPolicy" {
+        let oid = sp_resolve_org_id(input)
+        let pol_val = j_get(input, "policy")
+        let pol_str = if !pol_val.is_null() { pol_val.encode() } else { "{}" }
+        let _ = try sql"UPDATE organizations SET policy_json = $pol_str WHERE id = $oid".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "organizations/integrations" {
+        return .Some(rpc_ok("{\"integrations\":[]}"))
+    }
+
+    if path == "dashboard/list" {
+        let rows = sql"SELECT t.title AS title, COALESCE(b.name, '') AS bot_name, t.group_id AS group_id, t.bot_id AS bot_id FROM threads t LEFT JOIN bots b ON b.id = t.bot_id WHERE t.space_id = ${ctx.space_id} ORDER BY t.updated_at DESC LIMIT 20".query_as<SpDashboardRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let title = if r.title.is_empty() { "Conversation" } else { r.title.clone() }
+            items.push("{\"title\":${j_quote(title)},\"botName\":${j_quote(r.bot_name)},\"groupId\":${sp_nullable_str(r.group_id)},\"botId\":${sp_nullable_str(r.bot_id)}}")
+        }
+        return .Some(rpc_ok("{\"items\":${join_json_array(items)}}"))
+    }
+
+    if path == "usage/summary" {
+        let run_count = sql"SELECT count(*) FROM runs WHERE space_id = ${ctx.space_id}".scalar<i64>() ?? 0
+        let total_tokens = run_count * 250
+        return .Some(rpc_ok("{\"runs\":$run_count,\"totalTokens\":$total_tokens}"))
+    }
+
+    if path == "usage/limits" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "usage/list" {
+        let rows = sql"SELECT id, bot_id, thread_id, status, created_at, updated_at FROM runs WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC LIMIT 50".query_as<SpRunRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"botId\":${sp_nullable_str(r.bot_id)},\"threadId\":${j_quote(r.thread_id)},\"status\":${j_quote(r.status)},\"createdAt\":${j_quote(r.created_at)},\"updatedAt\":${j_quote(r.updated_at)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "usage/breakdown" {
+        let rows = sql"SELECT bot_id, count(*) AS run_count FROM runs WHERE space_id = ${ctx.space_id} GROUP BY bot_id ORDER BY run_count DESC".query_as<SpUsageBreakdownRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let tokens = r.run_count * 250
+            items.push("{\"botId\":${sp_nullable_str(r.bot_id)},\"runs\":${r.run_count},\"totalTokens\":$tokens}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "billing/status" {
+        return .Some(rpc_ok("{\"plan\":\"self_hosted\",\"status\":\"active\",\"credits\":0}"))
+    }
+
+    if path.starts_with("billing/") {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path.starts_with("availability/") {
+        if path == "availability/get" || path == "availability/list" {
+            return .Some(rpc_ok("{\"available\":true,\"slots\":[],\"timezone\":\"UTC\"}"))
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    .None
+}

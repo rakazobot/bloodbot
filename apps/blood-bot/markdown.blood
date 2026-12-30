@@ -1,0 +1,389 @@
+namespace bloodbot
+
+@derive(Copy)
+priv enum MdKind { Plain, Bold, Italic, Code, Link }
+priv struct MdSpan { kind: MdKind, text: str, url: str = "" }
+
+// Parse inline markdown (**bold**, *italic*, `code`, [label](url)) into typed spans.
+priv fn parse_inline_md(line: str) -> Vec<MdSpan> {
+    let out: Vec<MdSpan> = []
+    let bytes: [u8] = line
+    let n = line.len()
+    let i = 0u64
+    let plain_start = 0u64
+
+    while i < n {
+        let b = bytes[i]
+        // Inline code: `...`
+        if b == 96 {
+            let end = line.find_from("`", i + 1) ?? 0u64
+            if end > i + 1 {
+                if i > plain_start { out.push(MdSpan { kind: .Plain, text: line[plain_start..i].clone() }) }
+                out.push(MdSpan { kind: .Code, text: line[i + 1..end].clone() })
+                i = end + 1
+                plain_start = i
+                continue
+            }
+        }
+        // Bold: **...**
+        if b == 42 && i + 1 < n && bytes[i + 1] == 42 {
+            let end = line.find_from("**", i + 2) ?? 0u64
+            if end > i + 2 {
+                if i > plain_start { out.push(MdSpan { kind: .Plain, text: line[plain_start..i].clone() }) }
+                out.push(MdSpan { kind: .Bold, text: line[i + 2..end].clone() })
+                i = end + 2
+                plain_start = i
+                continue
+            }
+        }
+        // Italic: *...*
+        if b == 42 && (i + 1 >= n || bytes[i + 1] != 42) {
+            let end = line.find_from("*", i + 1) ?? 0u64
+            if end > i + 1 && !line[i + 1..end].starts_with(" ") {
+                if i > plain_start { out.push(MdSpan { kind: .Plain, text: line[plain_start..i].clone() }) }
+                out.push(MdSpan { kind: .Italic, text: line[i + 1..end].clone() })
+                i = end + 1
+                plain_start = i
+                continue
+            }
+        }
+        // Link: [label](url)
+        if b == 91 {
+            let close_br = line.find_from("](", i + 1) ?? 0u64
+            if close_br > i + 1 {
+                let close_p = line.find_from(")", close_br + 2) ?? 0u64
+                if close_p > close_br + 2 {
+                    if i > plain_start { out.push(MdSpan { kind: .Plain, text: line[plain_start..i].clone() }) }
+                    out.push(MdSpan {
+                        kind: .Link,
+                        text: line[i + 1..close_br].clone(),
+                        url: line[close_br + 2..close_p].clone(),
+                    })
+                    i = close_p + 1
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if plain_start < n {
+        out.push(MdSpan { kind: .Plain, text: line[plain_start..n].clone() })
+    }
+    move out
+}
+
+// Strip inline markdown markers for plain-text fallback / table cells.
+priv fn strip_inline_md(text: str) -> str {
+    let spans = parse_inline_md(text)
+    let out = ""
+    for sp in spans { out.push(sp.text) }
+    out
+}
+
+// Render a single selectable read-only text segment using ui.TextField so users can drag-select & Cmd+C.
+priv fn selectable_span(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, font: ui.Font, color: ui.Color, bg: ui.Color, radius: f32, pad_x: f32) {
+    let st = v.style(ui.Style {
+        font,
+        color: .Some(color),
+        bg: .Some(bg),
+        radius,
+        pad: ui.Insets.xy(pad_x, 0.0),
+    })
+    let tf = ui.TextField { read_only: true, value: text.clone() }
+    v.text_field(
+        key,
+        "",
+        tf,
+        ui.FieldSpec { w: .Fixed(w), h: .Fixed(h), style: st },
+        |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } },
+    )
+}
+
+priv struct InlinePiece {
+    kind: MdKind,
+    text: str,
+    url: str,
+    w: f32,
+}
+
+// Split spans into wrappable word-level pieces so inline bold/code/links wrap cleanly inside `max_w`.
+priv fn wrap_inline_lines(mut v: ui.View<Msg>, spans: Vec<MdSpan>, pt: f32, base_face: u8, max_w: f32) -> Vec<Vec<InlinePiece>> {
+    let lines: Vec<Vec<InlinePiece>> = []
+    let cur: Vec<InlinePiece> = []
+    let cur_w = 0.0f32
+
+    for sp in spans {
+        let is_code = sp.kind is .Code
+        let face = match sp.kind {
+            .Bold => ui.FACE_BOLD,
+            .Code => ui.FACE_MONO,
+            .Italic => ui.FACE_LIGHT,
+            .Link => ui.FACE_MEDIUM,
+            .Plain => base_face,
+        }
+        let font = ui.Font.sized(if is_code { pt - 1.5 } else { pt }, face)
+        let extra = if is_code { 10.0f32 } else { 2.0f32 }
+
+        if is_code {
+            let w = std.num.min(max_w, v.measure_text(sp.text, font) + extra)
+            if !cur.is_empty() && cur_w + w > max_w {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+            }
+            cur.push(InlinePiece { kind: sp.kind, text: sp.text.clone(), url: sp.url.clone(), w })
+            cur_w += w
+            continue
+        }
+
+        // Split non-code span by spaces to wrap cleanly at word boundaries
+        let words = sp.text.split(" ")
+        let chunk = ""
+        for wi in 0..words.len() {
+            let word = words[wi]
+            let sep = if wi + 1 < words.len() { " " } else { "" }
+            let token = "$word$sep"
+            if token.is_empty() { continue }
+            let cand = "$chunk$token"
+            let cand_w = v.measure_text(cand, font) + extra
+            if cur_w + cand_w <= max_w {
+                chunk = cand
+            } else {
+                if !chunk.is_empty() {
+                    let cw = v.measure_text(chunk, font) + extra
+                    cur.push(InlinePiece { kind: sp.kind, text: chunk.clone(), url: sp.url.clone(), w: cw })
+                    cur_w += cw
+                    chunk = ""
+                }
+                if !cur.is_empty() {
+                    lines.push(std.mem.replace(mut cur, []))
+                    cur_w = 0.0
+                }
+                let trimmed = if chunk.is_empty() && cur.is_empty() && token.starts_with(" ") { token[1..token.len()].clone() } else { token }
+                chunk = trimmed
+            }
+        }
+        if !chunk.is_empty() {
+            let cw = std.num.min(max_w, v.measure_text(chunk, font) + extra)
+            if !cur.is_empty() && cur_w + cw > max_w {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+            }
+            cur.push(InlinePiece { kind: sp.kind, text: chunk, url: sp.url.clone(), w: cw })
+            cur_w += cw
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(move cur)
+    }
+    move lines
+}
+
+priv fn draw_inline_md(mut v: ui.View<Msg>, t: Theme, key: str, line: str, pt: f32, base_face: u8, ink: ui.Color, max_w: f32) {
+    let spans = parse_inline_md(line)
+    let wrapped = wrap_inline_lines(mut v, spans, pt, base_face, max_w)
+    let line_h = pt + 7.0
+    let clear = ui.Color.srgb(0, 0, 0, 0.0)
+    let code_bg = t.ink.with_alpha(0.08)
+
+    let col = v.open_col(key, ui.Box { gap: 2.0 })
+    for li in 0..wrapped.len() {
+        let row = v.open_row_ix(li, ui.Box { align: .Center, gap: 0.0 })
+        for pi in 0..wrapped[li].len() {
+            let p = wrapped[li][pi]
+            let is_code = p.kind is .Code
+            let face = match p.kind {
+                .Bold => ui.FACE_BOLD,
+                .Code => ui.FACE_MONO,
+                .Italic => ui.FACE_LIGHT,
+                .Link => ui.FACE_MEDIUM,
+                .Plain => base_face,
+            }
+            let font = ui.Font.sized(if is_code { pt - 1.5 } else { pt }, face)
+            let link_color = if t.dark { ui.Color.srgb(96, 165, 250, 1.0) } else { ui.Color.srgb(37, 99, 235, 1.0) }
+            let col_ink = match p.kind {
+                .Link => link_color,
+                .Italic => t.muted,
+                _ => ink,
+            }
+            if is_code {
+                selectable_span(mut v, "s$pi", p.text, p.w, line_h - 1.0, font, col_ink, code_bg, 5.0, 4.0)
+            } else {
+                selectable_span(mut v, "s$pi", p.text, p.w, line_h, font, col_ink, clear, 0.0, 0.0)
+            }
+        }
+        v.end(move row)
+    }
+    v.end(move col)
+}
+
+priv fn draw_code_block(mut v: ui.View<Msg>, t: Theme, key: str, lang: str, code_lines: Vec<str>, max_w: f32) {
+    let full_code = std.text.join(code_lines, "\n")
+    let card_bg = t.bg
+    let head_bg = t.active
+    let clear = ui.Color.srgb(0, 0, 0, 0.0)
+    let label = if lang.is_empty() { "code" } else { lang.clone() }
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+
+    let card = v.open_col(key, ui.Box {
+        w: .Fixed(max_w),
+        style: v.style(ui.Style {
+            radius: 10.0,
+            clip_children: true,
+            bg: .Some(card_bg),
+            border: .Some(t.line),
+            border_w: 1.0,
+        }),
+    })
+
+    // Header bar with language badge + Copy button
+    let hdr = v.open_row("hdr", ui.Box {
+        align: .Center,
+        pad: ui.Insets.xy(12.0, 6.0),
+        style: fill(mut v, head_bg, 0.0),
+    })
+    text(mut v, "lang", label, 12.0, ui.FACE_SEMIBOLD, t.muted)
+    v.space()
+    let cp = v.open_row("copy", ui.Box {
+        w: .Hug,
+        align: .Center,
+        pad: ui.Insets.xy(10.0, 3.0),
+        style: v.style(ui.Style {
+            bg: .Some(t.raised),
+            hover_bg: .Some(t.ink.with_alpha(0.12)),
+            radius: 6.0,
+            border: .Some(t.line),
+            border_w: 1.0,
+        }),
+    })
+    v.on_click(click("copy-code:$full_code", "Copy code"))
+    text(mut v, "lbl", "Copy", 11.5, ui.FACE_SEMIBOLD, t.ink)
+    v.end(move cp)
+    v.end(move hdr)
+
+    // Divider
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: fill(mut v, t.line, 0.0) })
+
+    // Selectable monospace code lines
+    let body = v.open_col("body", ui.Box { pad: ui.Insets.xy(12.0, 10.0), gap: 2.0 })
+    let inner_w = max_w - 24.0
+    for ci in 0..code_lines.len() {
+        let cl = code_lines[ci]
+        if cl.is_empty() {
+            v.rect("sp$ci", ui.Box { h: .Fixed(10.0) })
+        } else {
+            let lw = std.num.max(inner_w, v.measure_text(cl, mono) + 4.0)
+            let clamped = std.num.min(inner_w, lw)
+            selectable_span(mut v, "c$ci", cl, clamped, 19.0, mono, t.ink, clear, 0.0, 0.0)
+        }
+    }
+    v.end(move body)
+    v.end(move card)
+}
+
+priv fn is_ordered_item(line: str) -> u64 {
+    let bytes: [u8] = line
+    let i = 0u64
+    while i < line.len() && bytes[i] >= 48 && bytes[i] <= 57 { i += 1 }
+    if i > 0 && i + 1 < line.len() && bytes[i] == 46 && bytes[i + 1] == 32 {
+        return i + 2
+    }
+    0u64
+}
+
+// Render full Markdown (headings, fenced code blocks with Copy, pipe tables, lists, blockquotes,
+// horizontal rules, and inline bold/italic/code/links with selectable text).
+priv fn formatted(mut v: ui.View<Msg>, t: Theme, body: str, width: f32) {
+    let lines = body.split("\n")
+    let next = 0u64
+    for i in 0..lines.len() {
+        if i < next { continue }
+        let line = lines[i].clone()
+        let trimmed = line.trim()
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            let lang = trimmed[3..trimmed.len()].trim()
+            let code_lines: Vec<str> = []
+            let j = i + 1
+            while j < lines.len() {
+                if lines[j].trim().starts_with("```") { j += 1; break }
+                code_lines.push(lines[j].clone())
+                j += 1
+            }
+            let wrap = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 5.0) })
+            draw_code_block(mut v, t, "code", lang, code_lines, width)
+            v.end(move wrap)
+            next = j
+            continue
+        }
+
+        // Pipe table
+        if parse_table(lines, i) is .Some(tab) {
+            let block = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 5.0) })
+            draw_table(mut v, t, tab, width)
+            v.end(move block)
+            next = tab.next
+            continue
+        }
+
+        // Horizontal rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            let hr = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 8.0) })
+            v.rect("hr", ui.Box { h: .Fixed(1.0), style: fill(mut v, t.line, 0.0) })
+            v.end(move hr)
+            continue
+        }
+
+        // Empty line spacer
+        if trimmed.is_empty() {
+            let sp = v.open_col_ix(i, ui.Box { h: .Fixed(6.0) })
+            v.end(move sp)
+            continue
+        }
+
+        // Headings
+        if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
+            let at = if line.starts_with("# ") { 2u64 } else if line.starts_with("## ") { 3u64 } else { 4u64 }
+            let hpt = if at == 2 { 19.0f32 } else if at == 3 { 17.0f32 } else { 15.5f32 }
+            let part = v.open_col_ix(i, ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 3.0 } })
+            draw_inline_md(mut v, t, "h", line[at..line.len()].clone(), hpt, ui.FACE_BOLD, t.ink, width)
+            v.end(move part)
+            continue
+        }
+
+        // Blockquote
+        if line.starts_with("> ") {
+            let qrow = v.open_row_ix(i, ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 3.0) })
+            v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: fill(mut v, t.muted, 1.5) })
+            draw_inline_md(mut v, t, "q", line[2..line.len()].clone(), 14.5, ui.FACE_REGULAR, t.muted, width - 14.0)
+            v.end(move qrow)
+            continue
+        }
+
+        // Bullet list item
+        if line.starts_with("- ") || line.starts_with("* ") {
+            let lrow = v.open_row_ix(i, ui.Box { gap: 8.0, pad: ui.Insets { left: 4.0, right: 0.0, top: 2.0, bottom: 2.0 } })
+            text(mut v, "bul", "•", 15.0, ui.FACE_BOLD, t.muted)
+            draw_inline_md(mut v, t, "li", line[2..line.len()].clone(), 15.0, ui.FACE_REGULAR, t.ink, width - 20.0)
+            v.end(move lrow)
+            continue
+        }
+
+        // Ordered list item (1. , 2. , ...)
+        let ord_at = is_ordered_item(line)
+        if ord_at > 0 {
+            let lrow = v.open_row_ix(i, ui.Box { gap: 6.0, pad: ui.Insets { left: 4.0, right: 0.0, top: 2.0, bottom: 2.0 } })
+            let marker = line[0..ord_at - 1].clone()
+            text(mut v, "num", marker, 14.5, ui.FACE_SEMIBOLD, t.muted)
+            draw_inline_md(mut v, t, "li", line[ord_at..line.len()].clone(), 15.0, ui.FACE_REGULAR, t.ink, width - 26.0)
+            v.end(move lrow)
+            continue
+        }
+
+        // Normal paragraph line with inline markdown & selectable text
+        let part = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 2.0) })
+        draw_inline_md(mut v, t, "p", line, 15.0, ui.FACE_REGULAR, t.ink, width)
+        v.end(move part)
+    }
+}

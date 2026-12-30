@@ -631,6 +631,11 @@ priv fn update(mut s: State, e: Event) -> bool {
         s.reply_page.confirm=""
         if s.pins.is_null() {rpc(mut s,"message-pins","threads/pins",thread_target(s))}
         s.selected = if id == s.selected { "" } else { id.clone() }
+    } else if action == "noop" {
+        return false
+    } else if action.starts_with("copy-code:") {
+        s.copy = std.text.strip_prefix(action, "copy-code:") ?? ""
+        return true
     } else if action == "copy" || action == "reply" {
         for row in s.rows {
             if field(row, "id") != s.selected { continue }

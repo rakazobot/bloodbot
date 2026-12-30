@@ -1,0 +1,759 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct RoutineRow {
+    pub id: str,
+    pub bot_id: str,
+    pub name: str,
+    pub prompt: str,
+    pub schedule_json: str,
+    pub timezone: str,
+    pub active: i64,
+    pub run_in_chat: i64,
+    pub ends_on: str,
+    pub last_run_at: str,
+    pub next_run_at: str,
+}
+
+@derive(sql.Row)
+priv struct RoutineRunRow {
+    pub id: str,
+    pub status: str,
+    pub summary: str,
+    pub started_at: str,
+    pub finished_at: str,
+}
+
+@derive(sql.Row)
+priv struct AgentSkillRow {
+    pub id: str,
+    pub bot_id: str,
+    pub name: str,
+    pub description: str,
+    pub content: str,
+    pub status: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct MemoryRow {
+    pub id: str,
+    pub space_id: str,
+    pub bot_id: str,
+    pub scope: str,
+    pub content: str,
+    pub version: i64,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct ScratchpadRow {
+    pub id: str,
+    pub bot_id: str,
+    pub title: str,
+    pub content: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SearchBotRow {
+    pub id: str,
+    pub name: str,
+    pub title: str,
+    pub description: str,
+}
+
+@derive(sql.Row)
+priv struct SearchMessageRow {
+    pub id: str,
+    pub thread_id: str,
+    pub bot_id: str,
+    pub text: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SearchPageRow {
+    pub id: str,
+    pub title: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct SearchCollectionRow {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+}
+
+priv fn rs_opt_str_json(s: str) -> str {
+    if s.is_empty() { "null" } else { j_quote(s) }
+}
+
+priv fn rs_extract_crons_json(schedule_json: str) -> str {
+    let parsed = std.json.Value.parse(schedule_json) ?? .Null
+    if parsed.is_array() {
+        return parsed.encode()
+    }
+    if parsed.is_object() {
+        let crons = j_get(parsed, "crons")
+        if crons.is_array() {
+            return crons.encode()
+        }
+    }
+    "[]"
+}
+
+priv fn rs_routine_json(r: RoutineRow) -> str {
+    let crons = rs_extract_crons_json(r.schedule_json)
+    let active_s = if i2b(r.active) { "true" } else { "false" }
+    "{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"name\":${j_quote(r.name)},\"prompt\":${j_quote(r.prompt)},\"crons\":$crons,\"timezone\":${j_quote(r.timezone)},\"editable\":true,\"active\":$active_s,\"activeRunId\":null,\"lastRunAt\":${rs_opt_str_json(r.last_run_at)},\"nextRunAt\":${rs_opt_str_json(r.next_run_at)},\"endsAt\":${rs_opt_str_json(r.ends_on)},\"githubEnabled\":false,\"webhookEnabled\":false,\"emailSenders\":[],\"messageProvider\":null,\"subscriptions\":[],\"watch\":null}"
+}
+
+priv fn rs_memory_path(id: str, bot_id: str, scope: str) -> str {
+    if !bot_id.is_empty() {
+        "bots/$bot_id/$id.md"
+    } else {
+        "$scope/$id.md"
+    }
+}
+
+priv fn rs_memory_json(r: MemoryRow) -> str {
+    let mpath = rs_memory_path(r.id, r.bot_id, r.scope)
+    "{\"id\":${j_quote(r.id)},\"path\":${j_quote(mpath)},\"content\":${j_quote(r.content)},\"revision\":${r.version},\"readOnly\":false,\"scope\":${j_quote(r.scope)},\"botId\":${j_quote(r.bot_id)},\"updatedAt\":${j_quote(r.updated_at)}}"
+}
+
+priv fn rs_kv_get(key: str) -> Option<str> needs { sql.Db } {
+    sql"SELECT v FROM kv_state WHERE k = $key LIMIT 1".scalar_opt<str>() ?? .None
+}
+
+priv fn rs_kv_set(key: str, val: str, now: str) needs { sql.Db } {
+    let _ = try sql"DELETE FROM kv_state WHERE k = $key".exec()
+    let _ = try sql"INSERT INTO kv_state(k, v, updated_at) VALUES($key, $val, $now)".exec()
+}
+
+pub fn handle_routines_skills_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> Option<http.Response> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    // ---- Routines ----
+    if path == "routines/list" {
+        let bot_id = j_str(input, "botId")
+        let rows = if bot_id.is_empty() {
+            sql"SELECT id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, ends_on, last_run_at, next_run_at FROM routines WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC".query_as<RoutineRow>() ?? []
+        } else {
+            sql"SELECT id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, ends_on, last_run_at, next_run_at FROM routines WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id ORDER BY created_at DESC".query_as<RoutineRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(rs_routine_json(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "routines/create" {
+        let id = new_id("rtn")
+        let bot_id = j_str(input, "botId")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "Routine" }
+        let prompt = j_str(input, "prompt")
+        let tz = j_str(input, "timezone")
+        if tz.is_empty() { tz = "UTC" }
+        let active = b2i(j_bool(input, "active", true))
+        let run_in_chat = b2i(j_bool(input, "runInChat", true))
+        let ends_on = j_str(input, "endsAt")
+        if ends_on.is_empty() { ends_on = j_str(input, "endsOn") }
+        let next_run_at = j_str(input, "runAt")
+        if next_run_at.is_empty() { next_run_at = j_str(input, "nextRunAt") }
+        let crons_v = j_get(input, "crons")
+        let sched_json = if crons_v.is_array() {
+            crons_v.encode()
+        } else {
+            let sched_v = j_get(input, "schedule")
+            if !sched_v.is_null() { sched_v.encode() } else { "[]" }
+        }
+        let _ = try sql"INSERT INTO routines(id, space_id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, ends_on, last_run_at, next_run_at, created_at, updated_at) VALUES($id, ${ctx.space_id}, $bot_id, $name, $prompt, $sched_json, $tz, $active, $run_in_chat, $ends_on, '', $next_run_at, $now, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)}}"))
+    }
+
+    if path == "routines/update" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "routineId") }
+        let found = sql"SELECT id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, ends_on, last_run_at, next_run_at FROM routines WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<RoutineRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Routine not found"))
+        }
+        let name = r.name
+        if j_opt_str(input, "name") is .Some(v) { name = v }
+        let prompt = r.prompt
+        if j_opt_str(input, "prompt") is .Some(v) { prompt = v }
+        let tz = r.timezone
+        if j_opt_str(input, "timezone") is .Some(v) { tz = v }
+        let active = r.active
+        if !j_get(input, "active").is_null() {
+            active = b2i(j_bool(input, "active", i2b(r.active)))
+        }
+        let sched_json = r.schedule_json
+        let crons_v = j_get(input, "crons")
+        if crons_v.is_array() {
+            sched_json = crons_v.encode()
+        }
+        let ends_on = r.ends_on
+        if j_opt_str(input, "endsAt") is .Some(v) {
+            ends_on = v
+        } else if j_opt_str(input, "endsOn") is .Some(v) {
+            ends_on = v
+        }
+        let next_run_at = r.next_run_at
+        if j_opt_str(input, "runAt") is .Some(v) {
+            next_run_at = v
+        } else if j_opt_str(input, "nextRunAt") is .Some(v) {
+            next_run_at = v
+        }
+        let _ = try sql"UPDATE routines SET name = $name, prompt = $prompt, schedule_json = $sched_json, timezone = $tz, active = $active, ends_on = $ends_on, next_run_at = $next_run_at, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(id)}}"))
+    }
+
+    if path == "routines/remove" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "routineId") }
+        let _ = try sql"DELETE FROM routine_runs WHERE routine_id = $id".exec()
+        let _ = try sql"DELETE FROM routines WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "routines/history" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "routineId") }
+        let rows = sql"SELECT id, status, summary, started_at, finished_at FROM routine_runs WHERE routine_id = $id ORDER BY started_at DESC LIMIT 50".query_as<RoutineRunRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"createdAt\":${j_quote(r.started_at)},\"status\":${j_quote(r.status)},\"summary\":${j_quote(r.summary)}}")
+        }
+        return .Some(rpc_ok("{\"runs\":${join_json_array(items)},\"nextCursor\":null}"))
+    }
+
+    if path == "routines/testRun" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "routineId") }
+        let run_id = new_id("rrun")
+        let _ = try sql"INSERT INTO routine_runs(id, routine_id, status, summary, started_at, finished_at) VALUES($run_id, $id, 'completed', 'Test run completed', $now, $now)".exec()
+        let _ = try sql"UPDATE routines SET last_run_at = $now, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"runId\":${j_quote(run_id)}}"))
+    }
+
+    if path == "routines/stopRun" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "routines/listForMentions" {
+        let rows = sql"SELECT id, bot_id, name, prompt, schedule_json, timezone, active, run_in_chat, ends_on, last_run_at, next_run_at FROM routines WHERE space_id = ${ctx.space_id} ORDER BY name ASC".query_as<RoutineRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            let active_s = if i2b(r.active) { "true" } else { "false" }
+            items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)},\"botId\":${j_quote(r.bot_id)},\"active\":$active_s}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "routines/runFromPage" {
+        let id = j_str(input, "routineId")
+        if id.is_empty() { id = j_str(input, "id") }
+        let run_id = new_id("rrun")
+        if !id.is_empty() {
+            let _ = try sql"INSERT INTO routine_runs(id, routine_id, status, summary, started_at, finished_at) VALUES($run_id, $id, 'completed', 'Run from page', $now, $now)".exec()
+            let _ = try sql"UPDATE routines SET last_run_at = $now, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"runId\":${j_quote(run_id)}}"))
+    }
+
+    if path == "routines/mcpEventServers" || path == "routines/mcpEventTypes" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    // ---- Agent Skills ----
+    if path == "agentSkills/list" {
+        let bot_id = j_str(input, "botId")
+        let rows = if bot_id.is_empty() {
+            sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE space_id = ${ctx.space_id} ORDER BY name ASC".query_as<AgentSkillRow>() ?? []
+        } else {
+            sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id ORDER BY name ASC".query_as<AgentSkillRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"name\":${j_quote(r.name)},\"description\":${j_quote(r.description)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "agentSkills/get" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let found = sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<AgentSkillRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Skill not found"))
+        }
+        return .Some(rpc_ok("{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"name\":${j_quote(r.name)},\"description\":${j_quote(r.description)},\"content\":${j_quote(r.content)},\"status\":${j_quote(r.status)},\"createdAt\":${j_quote(r.created_at)},\"updatedAt\":${j_quote(r.updated_at)}}"))
+    }
+
+    if path == "agentSkills/create" {
+        let id = new_id("skl")
+        let bot_id = j_str(input, "botId")
+        let name = j_str(input, "name").trim()
+        if name.is_empty() { name = "Skill" }
+        let desc = j_str(input, "description")
+        let content = j_str(input, "content")
+        let _ = try sql"INSERT INTO agent_skills(id, space_id, bot_id, name, description, content, status, created_at, updated_at) VALUES($id, ${ctx.space_id}, $bot_id, $name, $desc, $content, 'active', $now, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"name\":${j_quote(name)},\"description\":${j_quote(desc)},\"content\":${j_quote(content)},\"status\":\"active\"}"))
+    }
+
+    if path == "agentSkills/update" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let found = sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<AgentSkillRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Skill not found"))
+        }
+        let name = r.name
+        if j_opt_str(input, "name") is .Some(v) { name = v }
+        let desc = r.description
+        if j_opt_str(input, "description") is .Some(v) { desc = v }
+        let content = r.content
+        if j_opt_str(input, "content") is .Some(v) { content = v }
+        let status = r.status
+        if j_opt_str(input, "status") is .Some(v) { status = v }
+        let _ = try sql"UPDATE agent_skills SET name = $name, description = $desc, content = $content, status = $status, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"ok\":true}"))
+    }
+
+    if path == "agentSkills/remove" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let _ = try sql"DELETE FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- Skills ----
+    if path == "skills/list" {
+        let bot_id = j_str(input, "botId")
+        let rows = if bot_id.is_empty() {
+            sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<AgentSkillRow>() ?? []
+        } else {
+            sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id ORDER BY updated_at DESC".query_as<AgentSkillRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            let active_s = if r.status == "active" { "true" } else { "false" }
+            items.push("{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"name\":${j_quote(r.name)},\"description\":${j_quote(r.description)},\"content\":${j_quote(r.content)},\"status\":${j_quote(r.status)},\"active\":$active_s,\"updatedAt\":${j_quote(r.updated_at)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "skills/get" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let found = sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<AgentSkillRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Skill not found"))
+        }
+        let active_s = if r.status == "active" { "true" } else { "false" }
+        return .Some(rpc_ok("{\"id\":${j_quote(r.id)},\"botId\":${j_quote(r.bot_id)},\"name\":${j_quote(r.name)},\"description\":${j_quote(r.description)},\"content\":${j_quote(r.content)},\"status\":${j_quote(r.status)},\"active\":$active_s,\"createdAt\":${j_quote(r.created_at)},\"updatedAt\":${j_quote(r.updated_at)}}"))
+    }
+
+    if path == "skills/save" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let bot_id = j_str(input, "botId")
+        let name = j_str(input, "name").trim()
+        let desc = j_str(input, "description")
+        let content = j_str(input, "content")
+        if content.is_empty() { content = j_str(input, "draft") }
+        if !id.is_empty() {
+            let existing = sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<AgentSkillRow>() ?? .None
+            if existing is .Some(r) {
+                let new_name = if name.is_empty() { r.name } else { name }
+                let new_desc = if j_opt_str(input, "description") is .Some(v) { v } else { r.description }
+                let new_content = if j_opt_str(input, "content") is .Some(v) { v } else if j_opt_str(input, "draft") is .Some(v) { v } else { r.content }
+                let _ = try sql"UPDATE agent_skills SET name = $new_name, description = $new_desc, content = $new_content, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+                return .Some(rpc_ok("{\"id\":${j_quote(id)},\"ok\":true}"))
+            }
+        }
+        let new_skill_id = if id.is_empty() { new_id("skl") } else { id }
+        let final_name = if name.is_empty() { "Skill" } else { name }
+        let _ = try sql"INSERT INTO agent_skills(id, space_id, bot_id, name, description, content, status, created_at, updated_at) VALUES($new_skill_id, ${ctx.space_id}, $bot_id, $final_name, $desc, $content, 'active', $now, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(new_skill_id)},\"ok\":true}"))
+    }
+
+    if path == "skills/remove" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let _ = try sql"DELETE FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "skills/start" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let _ = try sql"UPDATE agent_skills SET status = 'active', updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"active\"}"))
+    }
+
+    if path == "skills/stop" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let _ = try sql"UPDATE agent_skills SET status = 'stopped', updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"stopped\"}"))
+    }
+
+    if path == "skills/testRun" {
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"completed\",\"output\":\"\"}"))
+    }
+
+    if path == "skills/snapshot" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let found = sql"SELECT id, bot_id, name, description, content, status, created_at, updated_at FROM agent_skills WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<AgentSkillRow>() ?? .None
+        if found is .Some(r) {
+            return .Some(rpc_ok("{\"id\":${j_quote(r.id)},\"status\":${j_quote(r.status)},\"draft\":${j_quote(r.content)},\"events\":[]}"))
+        }
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"status\":\"idle\",\"draft\":\"\",\"events\":[]}"))
+    }
+
+    if path == "skills/appendEvent" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "skills/updateDraft" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "skillId") }
+        let draft = j_str(input, "draft")
+        if draft.is_empty() { draft = j_str(input, "content") }
+        if !id.is_empty() {
+            let _ = try sql"UPDATE agent_skills SET content = $draft, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- Memory ----
+    if path == "memory/list" {
+        let bot_id = j_str(input, "botId")
+        let rows = if bot_id.is_empty() {
+            sql"SELECT id, space_id, bot_id, scope, content, version, updated_at FROM memories WHERE user_id = ${ctx.user_id} ORDER BY updated_at DESC".query_as<MemoryRow>() ?? []
+        } else {
+            sql"SELECT id, space_id, bot_id, scope, content, version, updated_at FROM memories WHERE user_id = ${ctx.user_id} AND bot_id = $bot_id ORDER BY updated_at DESC".query_as<MemoryRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(rs_memory_json(r))
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "memory/update" {
+        let id = j_str(input, "id")
+        let content = j_str(input, "content")
+        let scope = j_str(input, "scope")
+        if scope.is_empty() { scope = "user" }
+        let bot_id = j_str(input, "botId")
+        if !id.is_empty() {
+            let found = sql"SELECT id, space_id, bot_id, scope, content, version, updated_at FROM memories WHERE id = $id AND user_id = ${ctx.user_id} LIMIT 1".query_opt<MemoryRow>() ?? .None
+            if found is .Some(r) {
+                let next_ver = r.version + 1
+                let _ = try sql"UPDATE memories SET content = $content, version = $next_ver, updated_at = $now WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+                publish_user_notice(ctx.user_id, "memory")
+                let updated = MemoryRow {
+                    id: r.id,
+                    space_id: r.space_id,
+                    bot_id: r.bot_id,
+                    scope: r.scope,
+                    content,
+                    version: next_ver,
+                    updated_at: now,
+                }
+                return .Some(rpc_ok(rs_memory_json(updated)))
+            }
+        }
+        let mem_id = if id.is_empty() { new_id("mem") } else { id }
+        let _ = try sql"INSERT INTO memories(id, user_id, space_id, bot_id, scope, content, version, created_at, updated_at) VALUES($mem_id, ${ctx.user_id}, ${ctx.space_id}, $bot_id, $scope, $content, 1, $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "memory")
+        let created = MemoryRow {
+            id: mem_id,
+            space_id: ctx.space_id.clone(),
+            bot_id,
+            scope,
+            content,
+            version: 1,
+            updated_at: now,
+        }
+        return .Some(rpc_ok(rs_memory_json(created)))
+    }
+
+    if path == "memory/remove" {
+        let id = j_str(input, "id")
+        let _ = try sql"DELETE FROM memories WHERE id = $id AND user_id = ${ctx.user_id}".exec()
+        publish_user_notice(ctx.user_id, "memory")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "memory/budget" {
+        let rows = sql"SELECT id, space_id, bot_id, scope, content, version, updated_at FROM memories WHERE user_id = ${ctx.user_id}".query_as<MemoryRow>() ?? []
+        let used: u64 = 0
+        let count: i64 = 0
+        for r in rows {
+            used = used + r.content.len()
+            count = count + 1
+        }
+        return .Some(rpc_ok("{\"usedChars\":$used,\"maxChars\":100000,\"count\":$count}"))
+    }
+
+    if path == "memory/providers" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "memory/providerConfig" {
+        return .Some(rpc_ok("{\"configured\":false,\"config\":{}}"))
+    }
+
+    if path == "memory/connectProvider" || path == "memory/disconnectProvider" || path == "memory/updateProvider" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "memory/suggestions" {
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "memory/reviewSuggestion" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "memory/setDefaultScope" {
+        let scope = j_str(input, "scope")
+        if scope.is_empty() { scope = "user" }
+        rs_kv_set("memory_scope:${ctx.user_id}", scope, now)
+        publish_user_notice(ctx.user_id, "memory")
+        return .Some(rpc_ok("{\"ok\":true,\"scope\":${j_quote(scope)}}"))
+    }
+
+    if path == "memory/exportMarkdown" {
+        let rows = sql"SELECT id, space_id, bot_id, scope, content, version, updated_at FROM memories WHERE user_id = ${ctx.user_id} ORDER BY updated_at DESC".query_as<MemoryRow>() ?? []
+        let sections: Vec<str> = []
+        for r in rows {
+            sections.push("## ${rs_memory_path(r.id, r.bot_id, r.scope)}\n\n${r.content}")
+        }
+        let md = std.text.join(sections, "\n\n")
+        return .Some(rpc_ok("{\"markdown\":${j_quote(md)}}"))
+    }
+
+    // ---- Scratchpad ----
+    if path == "scratchpad/list" {
+        let bot_id = j_str(input, "botId")
+        let rows = if bot_id.is_empty() {
+            sql"SELECT id, bot_id, title, content, updated_at FROM scratchpads WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC".query_as<ScratchpadRow>() ?? []
+        } else {
+            sql"SELECT id, bot_id, title, content, updated_at FROM scratchpads WHERE space_id = ${ctx.space_id} AND bot_id = $bot_id ORDER BY updated_at DESC".query_as<ScratchpadRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"status\":\"open\",\"title\":${j_quote(r.title)},\"notes\":${j_quote(r.content)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "scratchpad/create" {
+        let id = new_id("scr")
+        let bot_id = j_str(input, "botId")
+        let title = j_str(input, "title")
+        let notes = j_str(input, "notes")
+        if notes.is_empty() { notes = j_str(input, "content") }
+        let _ = try sql"INSERT INTO scratchpads(id, space_id, bot_id, title, content, created_at, updated_at) VALUES($id, ${ctx.space_id}, $bot_id, $title, $notes, $now, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"status\":\"open\",\"title\":${j_quote(title)},\"notes\":${j_quote(notes)}}"))
+    }
+
+    if path == "scratchpad/update" {
+        let id = j_str(input, "id")
+        let found = sql"SELECT id, bot_id, title, content, updated_at FROM scratchpads WHERE id = $id AND space_id = ${ctx.space_id} LIMIT 1".query_opt<ScratchpadRow>() ?? .None
+        let .Some(r) = found else {
+            return .Some(rpc_err(404u16, "NOT_FOUND", "Scratchpad item not found"))
+        }
+        let title = r.title
+        if j_opt_str(input, "title") is .Some(v) { title = v }
+        let notes = r.content
+        if j_opt_str(input, "notes") is .Some(v) {
+            notes = v
+        } else if j_opt_str(input, "content") is .Some(v) {
+            notes = v
+        }
+        let _ = try sql"UPDATE scratchpads SET title = $title, content = $notes, updated_at = $now WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(id)},\"status\":\"open\",\"title\":${j_quote(title)},\"notes\":${j_quote(notes)}}"))
+    }
+
+    if path == "scratchpad/remove" {
+        let id = j_str(input, "id")
+        let _ = try sql"DELETE FROM scratchpads WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- Pins ----
+    let pins_key = "pins:${ctx.user_id}:${ctx.space_id}"
+
+    if path == "pins/list" {
+        let raw = rs_kv_get(pins_key) ?? "[]"
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        if parsed.is_array() {
+            return .Some(rpc_ok(parsed.encode()))
+        }
+        return .Some(rpc_ok("[]"))
+    }
+
+    if path == "pins/pin" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "itemId") }
+        if id.is_empty() { id = j_str(input, "targetId") }
+        let kind = j_str(input, "kind")
+        if kind.is_empty() { kind = j_str(input, "type") }
+        if kind.is_empty() { kind = "bot" }
+        let title = j_str(input, "title")
+
+        let raw = rs_kv_get(pins_key) ?? "[]"
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        let entries: Vec<str> = []
+        if parsed.is_array() {
+            for i in 0..parsed.len() {
+                let item = parsed.at(i) ?? .Null
+                let item_id = j_str(item, "id")
+                let item_kind = j_str(item, "kind")
+                if !(item_id == id && item_kind == kind) && !item_id.is_empty() {
+                    entries.push(item.encode())
+                }
+            }
+        }
+        if !id.is_empty() {
+            entries.push("{\"id\":${j_quote(id)},\"kind\":${j_quote(kind)},\"title\":${j_quote(title)},\"pinnedAt\":${j_quote(now)}}")
+            if kind == "bot" {
+                let _ = try sql"UPDATE bots SET pinned = 1 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            } else if kind == "page" {
+                let _ = try sql"UPDATE pages SET pinned = 1 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            } else if kind == "message" {
+                let _ = try sql"UPDATE messages SET pinned = 1 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+        }
+        let next_json = join_json_array(entries)
+        rs_kv_set(pins_key, next_json, now)
+        publish_user_notice(ctx.user_id, "pins")
+        return .Some(rpc_ok("{\"ok\":true,\"pins\":$next_json}"))
+    }
+
+    if path == "pins/unpin" {
+        let id = j_str(input, "id")
+        if id.is_empty() { id = j_str(input, "itemId") }
+        if id.is_empty() { id = j_str(input, "targetId") }
+        let kind = j_str(input, "kind")
+        if kind.is_empty() { kind = j_str(input, "type") }
+
+        let raw = rs_kv_get(pins_key) ?? "[]"
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        let entries: Vec<str> = []
+        if parsed.is_array() {
+            for i in 0..parsed.len() {
+                let item = parsed.at(i) ?? .Null
+                let item_id = j_str(item, "id")
+                let item_kind = j_str(item, "kind")
+                let matches_kind = kind.is_empty() || item_kind == kind
+                if !(item_id == id && matches_kind) && !item_id.is_empty() {
+                    entries.push(item.encode())
+                }
+            }
+        }
+        if !id.is_empty() {
+            if kind == "bot" || kind.is_empty() {
+                let _ = try sql"UPDATE bots SET pinned = 0 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if kind == "page" || kind.is_empty() {
+                let _ = try sql"UPDATE pages SET pinned = 0 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+            if kind == "message" || kind.is_empty() {
+                let _ = try sql"UPDATE messages SET pinned = 0 WHERE id = $id AND space_id = ${ctx.space_id}".exec()
+            }
+        }
+        let next_json = join_json_array(entries)
+        rs_kv_set(pins_key, next_json, now)
+        publish_user_notice(ctx.user_id, "pins")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "pins/reorder" {
+        let raw = rs_kv_get(pins_key) ?? "[]"
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        let order_v = j_get(input, "ids")
+        if !order_v.is_array() { order_v = j_get(input, "order") }
+        if !order_v.is_array() { order_v = j_get(input, "pins") }
+        if parsed.is_array() && order_v.is_array() {
+            let reordered: Vec<str> = []
+            for i in 0..order_v.len() {
+                let target_id = (order_v.at(i) ?? .Null).as_str() ?? j_str(order_v.at(i) ?? .Null, "id")
+                for j in 0..parsed.len() {
+                    let item = parsed.at(j) ?? .Null
+                    if j_str(item, "id") == target_id {
+                        reordered.push(item.encode())
+                    }
+                }
+            }
+            if reordered.len() > 0 {
+                let next_json = join_json_array(reordered)
+                rs_kv_set(pins_key, next_json, now)
+                publish_user_notice(ctx.user_id, "pins")
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    // ---- Search ----
+    if path == "search/query" {
+        let q = j_str(input, "query").trim().lower()
+        if q.is_empty() { q = j_str(input, "q").trim().lower() }
+        if q.is_empty() {
+            return .Some(rpc_ok("{\"bots\":[],\"messages\":[],\"pages\":[],\"collections\":[],\"results\":[]}"))
+        }
+
+        let bot_rows = sql"SELECT id, name, title, description FROM bots WHERE space_id = ${ctx.space_id} AND archived = 0 ORDER BY name ASC".query_as<SearchBotRow>() ?? []
+        let msg_rows = sql"SELECT id, thread_id, bot_id, text, created_at FROM messages WHERE space_id = ${ctx.space_id} ORDER BY created_at DESC LIMIT 200".query_as<SearchMessageRow>() ?? []
+        let page_rows = sql"SELECT id, title, updated_at FROM pages WHERE space_id = ${ctx.space_id} ORDER BY updated_at DESC LIMIT 100".query_as<SearchPageRow>() ?? []
+        let col_rows = sql"SELECT id, name, description FROM collections WHERE space_id = ${ctx.space_id} AND archived = 0 ORDER BY name ASC".query_as<SearchCollectionRow>() ?? []
+
+        let bots_out: Vec<str> = []
+        let msgs_out: Vec<str> = []
+        let pages_out: Vec<str> = []
+        let cols_out: Vec<str> = []
+        let unified: Vec<str> = []
+
+        for b in bot_rows {
+            if b.name.lower().contains(q) || b.title.lower().contains(q) || b.description.lower().contains(q) {
+                bots_out.push("{\"id\":${j_quote(b.id)},\"name\":${j_quote(b.name)},\"title\":${j_quote(b.title)},\"description\":${j_quote(b.description)}}")
+                unified.push("{\"id\":${j_quote(b.id)},\"kind\":\"bot\",\"title\":${j_quote(b.name)},\"snippet\":${j_quote(b.description)}}")
+            }
+        }
+        for m in msg_rows {
+            if m.text.lower().contains(q) {
+                msgs_out.push("{\"id\":${j_quote(m.id)},\"threadId\":${j_quote(m.thread_id)},\"botId\":${j_quote(m.bot_id)},\"text\":${j_quote(m.text)},\"createdAt\":${j_quote(m.created_at)}}")
+                unified.push("{\"id\":${j_quote(m.id)},\"kind\":\"message\",\"title\":${j_quote(m.thread_id)},\"snippet\":${j_quote(m.text)}}")
+            }
+        }
+        for p in page_rows {
+            if p.title.lower().contains(q) {
+                pages_out.push("{\"id\":${j_quote(p.id)},\"title\":${j_quote(p.title)},\"updatedAt\":${j_quote(p.updated_at)}}")
+                unified.push("{\"id\":${j_quote(p.id)},\"kind\":\"page\",\"title\":${j_quote(p.title)},\"snippet\":\"\"}")
+            }
+        }
+        for c in col_rows {
+            if c.name.lower().contains(q) || c.description.lower().contains(q) {
+                cols_out.push("{\"id\":${j_quote(c.id)},\"name\":${j_quote(c.name)},\"description\":${j_quote(c.description)}}")
+                unified.push("{\"id\":${j_quote(c.id)},\"kind\":\"collection\",\"title\":${j_quote(c.name)},\"snippet\":${j_quote(c.description)}}")
+            }
+        }
+
+        let body = "{\"bots\":${join_json_array(bots_out)},\"messages\":${join_json_array(msgs_out)},\"pages\":${join_json_array(pages_out)},\"collections\":${join_json_array(cols_out)},\"results\":${join_json_array(unified)}}"
+        return .Some(rpc_ok(body))
+    }
+
+    .None
+}

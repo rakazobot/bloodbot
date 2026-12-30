@@ -4,6 +4,7 @@
 <dict>
   <key>CFBundleIdentifier</key><string>dev.rakazo.bloodbot</string>
   <key>CFBundleExecutable</key><string>BloodBot</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleName</key><string>Blood Bot</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>

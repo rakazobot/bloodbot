@@ -1,0 +1,751 @@
+namespace bloodapi
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    pub id: str,
+    pub space_id: str,
+    pub bot_id: str,
+    pub group_id: str,
+    pub parent_thread_id: str,
+    pub anchor_message_id: str,
+    pub title: str,
+    pub cursor: i64,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    pub id: str,
+    pub thread_id: str,
+    pub seq: i64,
+    pub role: str,
+    pub author_id: str,
+    pub bot_id: str,
+    pub run_id: str,
+    pub reply_to_id: str,
+    pub text: str,
+    pub blocks_json: str,
+    pub reactions_json: str,
+    pub pinned: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct DedupeMessageRow {
+    pub id: str,
+    pub run_id: str,
+}
+
+@derive(sql.Row)
+priv struct RunRow {
+    pub id: str,
+    pub thread_id: str,
+    pub bot_id: str,
+    pub status: str,
+    pub retryable: i64,
+    pub prompt_text: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct RunListRow {
+    pub run_id: str,
+    pub bot_id: str,
+    pub bot_name: str,
+    pub group_id: str,
+    pub group_name: str,
+    pub status: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct BotInfoRow {
+    pub id: str,
+    pub name: str,
+    pub instructions: str,
+}
+
+@derive(sql.Row)
+priv struct GroupInfoRow {
+    pub id: str,
+    pub name: str,
+    pub members_json: str,
+}
+
+@derive(sql.Row)
+priv struct SideChatRow {
+    pub id: str,
+    pub anchor_message_id: str,
+    pub title: str,
+}
+
+@derive(sql.Row)
+priv struct CartItemRow {
+    pub id: str,
+    pub title: str,
+    pub price_cents: i64,
+    pub currency: str,
+    pub quantity: i64,
+    pub url: str,
+    pub meta_json: str,
+}
+
+@derive(sql.Row)
+priv struct LastUserPromptRow {
+    pub text: str,
+    pub reply_to_id: str,
+}
+
+priv fn opt_str_json(s: str) -> str {
+    if s.is_empty() { "null" } else { j_quote(s) }
+}
+
+priv fn serialize_message(m: MessageRow) -> str {
+    let blocks = if m.blocks_json.trim().is_empty() {
+        "[{\"kind\":\"text\",\"text\":${j_quote(m.text)}}]"
+    } else {
+        m.blocks_json.clone()
+    }
+    let reactions = if m.reactions_json.trim().is_empty() {
+        "[]"
+    } else {
+        m.reactions_json.clone()
+    }
+    "{\"id\":${j_quote(m.id)},\"botId\":${opt_str_json(m.bot_id)},\"runId\":${opt_str_json(m.run_id)},\"role\":${j_quote(m.role)},\"createdAt\":${j_quote(m.created_at)},\"replyToMessageId\":${opt_str_json(m.reply_to_id)},\"replyQuotes\":null,\"replyPreview\":null,\"blocks\":$blocks,\"reactions\":$reactions,\"pinned\":${if i2b(m.pinned) { "true" } else { "false" }}}"
+}
+
+priv fn serialize_run(r: RunRow, user_id: str) -> str {
+    "{\"id\":${j_quote(r.id)},\"status\":${j_quote(r.status)},\"userId\":${j_quote(user_id)},\"retryable\":${if i2b(r.retryable) { "true" } else { "false" }}}"
+}
+
+priv fn load_thread_by_id(tid: str) -> Option<ThreadRow> needs { sql.Db } {
+    sql"SELECT id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, updated_at FROM threads WHERE id = $tid LIMIT 1".query_opt<ThreadRow>() ?? .None
+}
+
+pub fn resolve_or_create_thread(
+    space_id: str,
+    bot_id: str,
+    group_id: str,
+    side_thread_id: str,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let now = now_iso()
+
+    if !side_thread_id.is_empty() {
+        let existing = sql"SELECT id FROM threads WHERE id = $side_thread_id LIMIT 1".scalar_opt<str>() ?? .None
+        if existing is .Some(id) {
+            return id
+        }
+        let _ = try sql"INSERT INTO threads(id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, created_at, updated_at) VALUES($side_thread_id, $space_id, $bot_id, $group_id, '', '', '', 0, $now, $now)".exec()
+        return side_thread_id.clone()
+    }
+
+    if !group_id.is_empty() {
+        let existing = sql"SELECT id FROM threads WHERE space_id = $space_id AND group_id = $group_id AND parent_thread_id = '' ORDER BY created_at ASC LIMIT 1".scalar_opt<str>() ?? .None
+        if existing is .Some(id) {
+            return id
+        }
+        let tid = new_id("thr")
+        let _ = try sql"INSERT INTO threads(id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, created_at, updated_at) VALUES($tid, $space_id, '', $group_id, '', '', '', 0, $now, $now)".exec()
+        return tid
+    }
+
+    let existing = sql"SELECT id FROM threads WHERE space_id = $space_id AND bot_id = $bot_id AND group_id = '' AND parent_thread_id = '' ORDER BY created_at ASC LIMIT 1".scalar_opt<str>() ?? .None
+    if existing is .Some(id) {
+        return id
+    }
+    let tid = new_id("thr")
+    let _ = try sql"INSERT INTO threads(id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, created_at, updated_at) VALUES($tid, $space_id, $bot_id, '', '', '', '', 0, $now, $now)".exec()
+    tid
+}
+
+priv fn resolve_thread_from_input(ctx: AuthCtx, input: std.json.Value) -> Option<ThreadRow> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let tid_in = j_str(input, "threadId").trim()
+    if !tid_in.is_empty() {
+        if load_thread_by_id(tid_in) is .Some(t) {
+            return .Some(t)
+        }
+    }
+    let bot_id = j_str(input, "botId").trim()
+    let group_id = j_str(input, "groupId").trim()
+    let side_id = j_str(input, "sideThreadId").trim()
+    if side_id.is_empty() {
+        side_id = j_str(input, "sideChatId").trim()
+    }
+    if bot_id.is_empty() && group_id.is_empty() && side_id.is_empty() {
+        return .None
+    }
+    let tid = resolve_or_create_thread(ctx.space_id, bot_id, group_id, side_id)
+    load_thread_by_id(tid)
+}
+
+priv fn resolve_bot_context(space_id: str, bot_id: str, group_id: str) -> (str, str, str) needs { sql.Db } {
+    if !bot_id.is_empty() {
+        let b = sql"SELECT id, name, instructions FROM bots WHERE id = $bot_id LIMIT 1".query_opt<BotInfoRow>() ?? .None
+        if b is .Some(row) {
+            return (row.id, row.name, row.instructions)
+        }
+    }
+    if !group_id.is_empty() {
+        let g = sql"SELECT id, name, members_json FROM groups WHERE id = $group_id LIMIT 1".query_opt<GroupInfoRow>() ?? .None
+        if g is .Some(gr) {
+            let members = std.json.Value.parse(gr.members_json) ?? .Null
+            if members.is_array() && members.len() > 0 {
+                let first_id = (members.at(0) ?? .Null).as_str() ?? ""
+                if !first_id.is_empty() {
+                    let b = sql"SELECT id, name, instructions FROM bots WHERE id = $first_id LIMIT 1".query_opt<BotInfoRow>() ?? .None
+                    if b is .Some(row) {
+                        return (row.id, row.name, row.instructions)
+                    }
+                }
+            }
+            return ("", gr.name, "")
+        }
+    }
+    let fallback = sql"SELECT id, name, instructions FROM bots WHERE space_id = $space_id AND archived = 0 ORDER BY position ASC, created_at ASC LIMIT 1".query_opt<BotInfoRow>() ?? .None
+    if fallback is .Some(row) {
+        return (row.id, row.name, row.instructions)
+    }
+    ("", "Assistant", "")
+}
+
+priv fn next_thread_cursor(tid: str) -> i64 needs { sql.Db, std.sys.Clock } {
+    let cur = sql"SELECT cursor FROM threads WHERE id = $tid LIMIT 1".scalar<i64>() ?? 0
+    let max_seq = sql"SELECT COALESCE(MAX(seq), 0) FROM messages WHERE thread_id = $tid".scalar<i64>() ?? 0
+    let base = if cur > max_seq { cur } else { max_seq }
+    let next = base + 1
+    let now = now_iso()
+    let _ = try sql"UPDATE threads SET cursor = $next, updated_at = $now WHERE id = $tid".exec()
+    next
+}
+
+priv fn run_bot_reply(
+    ctx: AuthCtx,
+    thread: ThreadRow,
+    prompt_text: str,
+    reply_to_id: str,
+) -> (str, str) needs { sql.Db, ConfigSvc, http.SseHub, http.Client, std.sys.Clock, std.sys.Random } {
+    let (resolved_bot_id, bot_name, instructions) = resolve_bot_context(ctx.space_id, thread.bot_id, thread.group_id)
+    let run_id = new_id("run")
+    let started_at = now_iso()
+    let _ = try sql"INSERT INTO runs(id, thread_id, space_id, bot_id, status, retryable, prompt_text, error_message, helper_json, created_at, updated_at) VALUES($run_id, ${thread.id}, ${ctx.space_id}, $resolved_bot_id, 'running', 0, $prompt_text, '', '{}', $started_at, $started_at)".exec()
+
+    publish_thread_event(
+        thread.id,
+        "{\"type\":\"run.started\",\"threadId\":${j_quote(thread.id)},\"runId\":${j_quote(run_id)},\"botId\":${opt_str_json(resolved_bot_id)},\"status\":\"running\"}",
+    )
+
+    let reply_text = generate_reply(ctx.user_id, bot_name, instructions, prompt_text)
+
+    publish_thread_event(
+        thread.id,
+        "{\"type\":\"thread.progress\",\"threadId\":${j_quote(thread.id)},\"runId\":${j_quote(run_id)},\"streaming\":true,\"delta\":${j_quote(reply_text)}}",
+    )
+
+    let bot_msg_id = new_id("msg")
+    let bot_seq = next_thread_cursor(thread.id)
+    let bot_created = now_iso()
+    let bot_blocks = "[{\"kind\":\"text\",\"text\":${j_quote(reply_text)}}]"
+    let _ = try sql"INSERT INTO messages(id, thread_id, space_id, seq, role, author_id, bot_id, run_id, reply_to_id, client_nonce, text, blocks_json, reactions_json, pinned, created_at) VALUES($bot_msg_id, ${thread.id}, ${ctx.space_id}, $bot_seq, 'bot', '', $resolved_bot_id, $run_id, $reply_to_id, '', $reply_text, $bot_blocks, '[]', 0, $bot_created)".exec()
+
+    let _ = try sql"UPDATE runs SET status = 'completed', retryable = 0, updated_at = $bot_created WHERE id = $run_id".exec()
+
+    let bot_msg_row = MessageRow {
+        id: bot_msg_id.clone(),
+        thread_id: thread.id.clone(),
+        seq: bot_seq,
+        role: "bot",
+        author_id: "",
+        bot_id: resolved_bot_id.clone(),
+        run_id: run_id.clone(),
+        reply_to_id: reply_to_id.clone(),
+        text: reply_text.clone(),
+        blocks_json: bot_blocks,
+        reactions_json: "[]",
+        pinned: 0,
+        created_at: bot_created.clone(),
+    }
+    let bot_msg_json = serialize_message(bot_msg_row)
+
+    publish_thread_event(
+        thread.id,
+        "{\"type\":\"thread.message.created\",\"threadId\":${j_quote(thread.id)},\"cursor\":$bot_seq,\"message\":$bot_msg_json}",
+    )
+    publish_thread_event(
+        thread.id,
+        "{\"type\":\"run.completed\",\"threadId\":${j_quote(thread.id)},\"runId\":${j_quote(run_id)},\"status\":\"completed\"}",
+    )
+    publish_user_notice(ctx.user_id, "roster")
+
+    (bot_msg_id, run_id)
+}
+
+priv fn execute_send_turn(
+    ctx: AuthCtx,
+    thread: ThreadRow,
+    user_text: str,
+    client_nonce: str,
+    reply_to_id: str,
+) -> (str, str) needs { sql.Db, ConfigSvc, http.SseHub, http.Client, std.sys.Clock, std.sys.Random } {
+    if !client_nonce.is_empty() {
+        let existing = sql"SELECT id, run_id FROM messages WHERE thread_id = ${thread.id} AND client_nonce = $client_nonce LIMIT 1".query_opt<DedupeMessageRow>() ?? .None
+        if existing is .Some(dup) {
+            let rid = dup.run_id
+            if rid.is_empty() {
+                let latest = sql"SELECT id FROM runs WHERE thread_id = ${thread.id} ORDER BY created_at DESC LIMIT 1".scalar_opt<str>() ?? .None
+                if latest is .Some(lr) { rid = lr }
+            }
+            return (dup.id, rid)
+        }
+    }
+
+    let user_msg_id = new_id("msg")
+    let user_seq = next_thread_cursor(thread.id)
+    let user_created = now_iso()
+    let user_blocks = "[{\"kind\":\"text\",\"text\":${j_quote(user_text)}}]"
+    let _ = try sql"INSERT INTO messages(id, thread_id, space_id, seq, role, author_id, bot_id, run_id, reply_to_id, client_nonce, text, blocks_json, reactions_json, pinned, created_at) VALUES($user_msg_id, ${thread.id}, ${ctx.space_id}, $user_seq, 'user', ${ctx.user_id}, '', '', $reply_to_id, $client_nonce, $user_text, $user_blocks, '[]', 0, $user_created)".exec()
+
+    let (_, run_id) = run_bot_reply(ctx, thread, user_text, "")
+    let _ = try sql"UPDATE messages SET run_id = $run_id WHERE id = $user_msg_id".exec()
+
+    (user_msg_id, run_id)
+}
+
+priv fn toggle_reaction_json(existing_json: str, emoji: str, user_id: str) -> str {
+    let arr = std.json.Value.parse(existing_json) ?? .Null
+    let out: Vec<str> = []
+    let matched = false
+    if arr.is_array() {
+        for i in 0..arr.len() {
+            let entry = arr.at(i) ?? .Null
+            let em = j_str(entry, "emoji")
+            if em.is_empty() { continue }
+            let uids_val = j_get(entry, "userIds")
+            let uids: Vec<str> = []
+            if uids_val.is_array() {
+                for j in 0..uids_val.len() {
+                    if (uids_val.at(j) ?? .Null).as_str() is .Some(u) {
+                        uids.push(u)
+                    }
+                }
+            }
+            if em == emoji {
+                matched = true
+                let had = false
+                for u in uids {
+                    if u == user_id { had = true }
+                }
+                if had {
+                    uids.retain { x => x != user_id }
+                } else {
+                    uids.push(user_id.clone())
+                }
+            }
+            if uids.len() > 0 {
+                let q_uids: Vec<str> = []
+                for u in uids { q_uids.push(j_quote(u)) }
+                out.push("{\"emoji\":${j_quote(em)},\"userIds\":${join_json_array(q_uids)},\"count\":${uids.len()}}")
+            }
+        }
+    }
+    if !matched && !emoji.is_empty() {
+        out.push("{\"emoji\":${j_quote(emoji)},\"userIds\":[${j_quote(user_id)}],\"count\":1}")
+    }
+    join_json_array(out)
+}
+
+pub fn handle_threads_rpc(
+    path: str,
+    ctx: AuthCtx,
+    input: std.json.Value,
+) -> Option<http.Response> needs { sql.Db, ConfigSvc, http.SseHub, http.Client, std.sys.Clock, std.sys.Random } {
+    if path == "threads/get" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "botId, groupId, or threadId is required."))
+        }
+        let rows = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE thread_id = ${t.id} ORDER BY seq ASC, created_at ASC LIMIT 200".query_as<MessageRow>() ?? []
+        let msg_items: Vec<str> = []
+        for r in rows {
+            msg_items.push(serialize_message(r))
+        }
+        let active_rows = sql"SELECT id, thread_id, bot_id, status, retryable, prompt_text, updated_at FROM runs WHERE thread_id = ${t.id} AND status = 'running' ORDER BY created_at DESC".query_as<RunRow>() ?? []
+        let active_items: Vec<str> = []
+        for ar in active_rows {
+            active_items.push(serialize_run(ar, ctx.user_id))
+        }
+        let latest_run = sql"SELECT id, thread_id, bot_id, status, retryable, prompt_text, updated_at FROM runs WHERE thread_id = ${t.id} ORDER BY created_at DESC LIMIT 1".query_opt<RunRow>() ?? .None
+        let run_json = match latest_run {
+            .Some(r) => serialize_run(r, ctx.user_id),
+            .None => "null",
+        }
+        let body = "{\"threadId\":${j_quote(t.id)},\"botId\":${opt_str_json(t.bot_id)},\"groupId\":${opt_str_json(t.group_id)},\"cursor\":${t.cursor},\"olderCursor\":null,\"messages\":${join_json_array(msg_items)},\"activeRuns\":${join_json_array(active_items)},\"run\":$run_json}"
+        return .Some(rpc_ok(body))
+    }
+
+    if path == "threads/messages" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "botId, groupId, or threadId is required."))
+        }
+        let before = j_i64(input, "before", 0)
+        let lim = j_i64(input, "limit", 50)
+        if lim <= 0 || lim > 200 { lim = 50 }
+        let rows = if before > 0 {
+            sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE thread_id = ${t.id} AND seq < $before ORDER BY seq DESC LIMIT $lim".query_as<MessageRow>() ?? []
+        } else {
+            sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE thread_id = ${t.id} ORDER BY seq DESC LIMIT $lim".query_as<MessageRow>() ?? []
+        }
+        let msg_items: Vec<str> = []
+        let n = rows.len()
+        let min_seq: i64 = 0
+        for i in 0..n {
+            let idx = n - 1 - i
+            if i == 0 { min_seq = rows[idx].seq }
+            msg_items.push(serialize_message(rows[idx]))
+        }
+        let older_cursor_json = "null"
+        if n > 0 && min_seq > 1 {
+            let older_count = sql"SELECT count(*) FROM messages WHERE thread_id = ${t.id} AND seq < $min_seq".scalar<i64>() ?? 0
+            if older_count > 0 {
+                older_cursor_json = "$min_seq"
+            }
+        }
+        return .Some(rpc_ok("{\"messages\":${join_json_array(msg_items)},\"olderCursor\":$older_cursor_json}"))
+    }
+
+    if path == "threads/send" || path == "threads/sendWithRoutines" || path == "threads/followUp" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "botId, groupId, or threadId is required."))
+        }
+        let text = j_str(input, "text")
+        if text.is_empty() { text = j_str(input, "content") }
+        if text.is_empty() { text = j_str(input, "message") }
+        if text.is_empty() { text = j_str(input, "prompt") }
+        let client_nonce = j_str(input, "clientNonce")
+        let reply_to = j_str(input, "replyToMessageId")
+        let (msg_id, run_id) = execute_send_turn(ctx, t, text, client_nonce, reply_to)
+        return .Some(rpc_ok("{\"threadId\":${j_quote(t.id)},\"messageId\":${j_quote(msg_id)},\"runId\":${j_quote(run_id)}}"))
+    }
+
+    if path == "threads/stop" || path == "threads/stopHelper" {
+        let now = now_iso()
+        let run_id_in = j_str(input, "runId")
+        if resolve_thread_from_input(ctx, input) is .Some(t) {
+            if !run_id_in.is_empty() {
+                let _ = try sql"UPDATE runs SET status = 'cancelled', retryable = 1, updated_at = $now WHERE id = $run_id_in AND thread_id = ${t.id}".exec()
+                publish_thread_event(t.id, "{\"type\":\"run.cancelled\",\"threadId\":${j_quote(t.id)},\"runId\":${j_quote(run_id_in)},\"status\":\"cancelled\"}")
+            } else {
+                let active = sql"SELECT id, thread_id, bot_id, status, retryable, prompt_text, updated_at FROM runs WHERE thread_id = ${t.id} AND status = 'running'".query_as<RunRow>() ?? []
+                let _ = try sql"UPDATE runs SET status = 'cancelled', retryable = 1, updated_at = $now WHERE thread_id = ${t.id} AND status = 'running'".exec()
+                for r in active {
+                    publish_thread_event(t.id, "{\"type\":\"run.cancelled\",\"threadId\":${j_quote(t.id)},\"runId\":${j_quote(r.id)},\"status\":\"cancelled\"}")
+                }
+                if active.len() == 0 {
+                    publish_thread_event(t.id, "{\"type\":\"run.cancelled\",\"threadId\":${j_quote(t.id)},\"runId\":null,\"status\":\"cancelled\"}")
+                }
+            }
+            publish_user_notice(ctx.user_id, "roster")
+        } else if !run_id_in.is_empty() {
+            let _ = try sql"UPDATE runs SET status = 'cancelled', retryable = 1, updated_at = $now WHERE id = $run_id_in".exec()
+        }
+        return .Some(rpc_ok("{\"ok\":true,\"stopped\":true}"))
+    }
+
+    if path == "threads/retry" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "botId, groupId, or threadId is required."))
+        }
+        let last = sql"SELECT text, reply_to_id FROM messages WHERE thread_id = ${t.id} AND role = 'user' ORDER BY seq DESC LIMIT 1".query_opt<LastUserPromptRow>() ?? .None
+        let .Some(prev) = last else {
+            return .Some(rpc_err(400u16, "NO_MESSAGE_TO_RETRY", "No previous user message to retry."))
+        }
+        let (bot_msg_id, run_id) = run_bot_reply(ctx, t, prev.text, "")
+        return .Some(rpc_ok("{\"threadId\":${j_quote(t.id)},\"messageId\":${j_quote(bot_msg_id)},\"runId\":${j_quote(run_id)}}"))
+    }
+
+    if path == "threads/clear" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "botId, groupId, or threadId is required."))
+        }
+        let now = now_iso()
+        let _ = try sql"DELETE FROM messages WHERE thread_id = ${t.id}".exec()
+        let _ = try sql"UPDATE runs SET status = 'cancelled', updated_at = $now WHERE thread_id = ${t.id} AND status = 'running'".exec()
+        let _ = try sql"UPDATE threads SET cursor = 0, updated_at = $now WHERE id = ${t.id}".exec()
+        publish_thread_event(t.id, "{\"type\":\"thread.cleared\",\"threadId\":${j_quote(t.id)}}")
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true,\"threadId\":${j_quote(t.id)}}"))
+    }
+
+    if path == "threads/markRead" || path == "threads/markUnread" || path == "threads/mute" || path == "threads/snooze" {
+        let bot_id = j_str(input, "botId").trim()
+        let group_id = j_str(input, "groupId").trim()
+        if bot_id.is_empty() && group_id.is_empty() {
+            if resolve_thread_from_input(ctx, input) is .Some(t) {
+                bot_id = t.bot_id
+                group_id = t.group_id
+            }
+        }
+        let now = now_iso()
+        if path == "threads/markRead" {
+            if !bot_id.is_empty() {
+                let _ = try sql"UPDATE bots SET unread_count = 0, updated_at = $now WHERE id = $bot_id".exec()
+            }
+            if !group_id.is_empty() {
+                let _ = try sql"UPDATE groups SET unread_count = 0, updated_at = $now WHERE id = $group_id".exec()
+            }
+        } else if path == "threads/markUnread" {
+            if !bot_id.is_empty() {
+                let _ = try sql"UPDATE bots SET unread_count = 1, updated_at = $now WHERE id = $bot_id".exec()
+            }
+            if !group_id.is_empty() {
+                let _ = try sql"UPDATE groups SET unread_count = 1, updated_at = $now WHERE id = $group_id".exec()
+            }
+        } else if path == "threads/mute" {
+            let muted = b2i(j_bool(input, "muted", true))
+            if !bot_id.is_empty() {
+                let _ = try sql"UPDATE bots SET muted = $muted, updated_at = $now WHERE id = $bot_id".exec()
+            }
+            if !group_id.is_empty() {
+                let _ = try sql"UPDATE groups SET muted = $muted, updated_at = $now WHERE id = $group_id".exec()
+            }
+        } else {
+            let until = j_str(input, "until")
+            if until.is_empty() { until = j_str(input, "snoozedUntil") }
+            if !bot_id.is_empty() {
+                let _ = try sql"UPDATE bots SET snoozed_until = $until, updated_at = $now WHERE id = $bot_id".exec()
+            }
+            if !group_id.is_empty() {
+                let _ = try sql"UPDATE groups SET snoozed_until = $until, updated_at = $now WHERE id = $group_id".exec()
+            }
+        }
+        publish_user_notice(ctx.user_id, "roster")
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "threads/react" {
+        let msg_id = j_str(input, "messageId").trim()
+        let emoji = j_str(input, "emoji").trim()
+        if emoji.is_empty() { emoji = j_str(input, "reaction").trim() }
+        if msg_id.is_empty() || emoji.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "messageId and emoji are required."))
+        }
+        let found = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE id = $msg_id LIMIT 1".query_opt<MessageRow>() ?? .None
+        let .Some(m) = found else {
+            return .Some(rpc_err(404u16, "MESSAGE_NOT_FOUND", "Message not found."))
+        }
+        let updated_reactions = toggle_reaction_json(m.reactions_json, emoji, ctx.user_id)
+        let _ = try sql"UPDATE messages SET reactions_json = $updated_reactions WHERE id = $msg_id".exec()
+        publish_thread_event(m.thread_id, "{\"type\":\"thread.reaction.updated\",\"threadId\":${j_quote(m.thread_id)},\"messageId\":${j_quote(msg_id)},\"reactions\":$updated_reactions}")
+        return .Some(rpc_ok("{\"ok\":true,\"messageId\":${j_quote(msg_id)},\"reactions\":$updated_reactions}"))
+    }
+
+    if path == "threads/pins" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("{\"pins\":[]}"))
+        }
+        let rows = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE thread_id = ${t.id} AND pinned = 1 ORDER BY seq DESC".query_as<MessageRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(serialize_message(r))
+        }
+        return .Some(rpc_ok("{\"pins\":${join_json_array(items)}}"))
+    }
+
+    if path == "threads/setPin" {
+        let msg_id = j_str(input, "messageId").trim()
+        if msg_id.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "messageId is required."))
+        }
+        let pinned = j_bool(input, "pinned", true)
+        let pin_i = b2i(pinned)
+        let _ = try sql"UPDATE messages SET pinned = $pin_i WHERE id = $msg_id".exec()
+        let tid = sql"SELECT thread_id FROM messages WHERE id = $msg_id LIMIT 1".scalar_opt<str>() ?? .None
+        if tid is .Some(thread_id) {
+            publish_thread_event(thread_id, "{\"type\":\"thread.pin.updated\",\"threadId\":${j_quote(thread_id)},\"messageId\":${j_quote(msg_id)},\"pinned\":${if pinned { "true" } else { "false" }}}")
+        }
+        publish_user_notice(ctx.user_id, "messagePins")
+        return .Some(rpc_ok("{\"ok\":true,\"messageId\":${j_quote(msg_id)},\"pinned\":${if pinned { "true" } else { "false" }}}"))
+    }
+
+    if path == "threads/sideChats" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("[]"))
+        }
+        let rows = sql"SELECT id, anchor_message_id, title FROM threads WHERE parent_thread_id = ${t.id} ORDER BY created_at ASC".query_as<SideChatRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"id\":${j_quote(r.id)},\"messageId\":${opt_str_json(r.anchor_message_id)},\"question\":${j_quote(r.title)}}")
+        }
+        return .Some(rpc_ok(join_json_array(items)))
+    }
+
+    if path == "threads/startSideChat" {
+        let .Some(parent) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "Parent thread is required."))
+        }
+        let anchor_id = j_str(input, "messageId").trim()
+        let question = j_str(input, "question").trim()
+        if question.is_empty() { question = j_str(input, "title").trim() }
+        let side_id = new_id("sthr")
+        let now = now_iso()
+        let _ = try sql"INSERT INTO threads(id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, created_at, updated_at) VALUES($side_id, ${ctx.space_id}, ${parent.bot_id}, ${parent.group_id}, ${parent.id}, $anchor_id, $question, 0, $now, $now)".exec()
+        return .Some(rpc_ok("{\"id\":${j_quote(side_id)}}"))
+    }
+
+    if path == "threads/createReplyPage" {
+        let msg_id = j_str(input, "messageId").trim()
+        if msg_id.is_empty() {
+            return .Some(rpc_err(400u16, "INVALID_INPUT", "messageId is required."))
+        }
+        let found = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE id = $msg_id LIMIT 1".query_opt<MessageRow>() ?? .None
+        let .Some(m) = found else {
+            return .Some(rpc_err(404u16, "MESSAGE_NOT_FOUND", "Message not found."))
+        }
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = "Reply Note" }
+        let page_id = new_id("pg")
+        let now = now_iso()
+        let content_json = "{\"markdown\":${j_quote(m.text)},\"sourceMessageId\":${j_quote(m.id)}}"
+        let _ = try sql"INSERT INTO pages(id, space_id, bot_id, thread_id, title, visibility, pinned, content_json, draft_json, created_at, updated_at) VALUES($page_id, ${ctx.space_id}, ${m.bot_id}, ${m.thread_id}, $title, 'private', 0, $content_json, '', $now, $now)".exec()
+        publish_user_notice(ctx.user_id, "pages")
+        return .Some(rpc_ok("{\"pageId\":${j_quote(page_id)}}"))
+    }
+
+    if path == "threads/cart" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("{\"items\":[],\"totalCents\":0}"))
+        }
+        let rows = sql"SELECT id, title, price_cents, currency, quantity, url, meta_json FROM cart_items WHERE thread_id = ${t.id} ORDER BY created_at ASC".query_as<CartItemRow>() ?? []
+        let items: Vec<str> = []
+        let total: i64 = 0
+        for r in rows {
+            total += r.price_cents * r.quantity
+            let meta = if r.meta_json.trim().is_empty() { "{}" } else { r.meta_json.clone() }
+            items.push("{\"id\":${j_quote(r.id)},\"title\":${j_quote(r.title)},\"priceCents\":${r.price_cents},\"currency\":${j_quote(r.currency)},\"quantity\":${r.quantity},\"url\":${j_quote(r.url)},\"meta\":$meta}")
+        }
+        return .Some(rpc_ok("{\"items\":${join_json_array(items)},\"totalCents\":$total}"))
+    }
+
+    if path == "threads/addCartItem" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_err(400u16, "INVALID_THREAD", "Thread is required."))
+        }
+        let title = j_str(input, "title").trim()
+        if title.is_empty() { title = "Item" }
+        let price_cents = j_i64(input, "priceCents", 0)
+        let currency = j_str(input, "currency").trim()
+        if currency.is_empty() { currency = "USD" }
+        let quantity = j_i64(input, "quantity", 1)
+        if quantity <= 0 { quantity = 1 }
+        let url = j_str(input, "url").trim()
+        let meta_val = j_get(input, "meta")
+        let meta_json = if meta_val.is_object() { meta_val.encode() } else { "{}" }
+        let item_id = new_id("cart")
+        let now = now_iso()
+        let _ = try sql"INSERT INTO cart_items(id, thread_id, title, price_cents, currency, quantity, url, meta_json, created_at) VALUES($item_id, ${t.id}, $title, $price_cents, $currency, $quantity, $url, $meta_json, $now)".exec()
+        publish_thread_event(t.id, "{\"type\":\"thread.cart.updated\",\"threadId\":${j_quote(t.id)}}")
+        return .Some(rpc_ok("{\"ok\":true,\"id\":${j_quote(item_id)}}"))
+    }
+
+    if path == "threads/clearCart" {
+        if resolve_thread_from_input(ctx, input) is .Some(t) {
+            let _ = try sql"DELETE FROM cart_items WHERE thread_id = ${t.id}".exec()
+            publish_thread_event(t.id, "{\"type\":\"thread.cart.updated\",\"threadId\":${j_quote(t.id)}}")
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "threads/replies" {
+        let msg_id = j_str(input, "messageId").trim()
+        if msg_id.is_empty() {
+            return .Some(rpc_ok("{\"messages\":[]}"))
+        }
+        let rows = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE reply_to_id = $msg_id ORDER BY seq ASC, created_at ASC".query_as<MessageRow>() ?? []
+        let items: Vec<str> = []
+        for r in rows {
+            items.push(serialize_message(r))
+        }
+        return .Some(rpc_ok("{\"messages\":${join_json_array(items)}}"))
+    }
+
+    if path == "threads/answer" || path == "threads/answerToolQuestion" {
+        let answer_text = j_str(input, "answer").trim()
+        if answer_text.is_empty() { answer_text = j_str(input, "text").trim() }
+        if !answer_text.is_empty() {
+            if resolve_thread_from_input(ctx, input) is .Some(t) {
+                let (msg_id, run_id) = execute_send_turn(ctx, t, answer_text, "", "")
+                return .Some(rpc_ok("{\"ok\":true,\"threadId\":${j_quote(t.id)},\"messageId\":${j_quote(msg_id)},\"runId\":${j_quote(run_id)}}"))
+            }
+        }
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "threads/skipImage" {
+        return .Some(rpc_ok("{\"ok\":true}"))
+    }
+
+    if path == "threads/answerCall" || path == "threads/confirmCallAnswer" {
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"active\"}"))
+    }
+
+    if path == "threads/releaseCallAnswer" || path == "threads/declineCall" || path == "threads/endCall" {
+        return .Some(rpc_ok("{\"ok\":true,\"status\":\"ended\"}"))
+    }
+
+    if path == "threads/exportMarkdown" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("{\"markdown\":\"\"}"))
+        }
+        let rows = sql"SELECT id, thread_id, seq, role, author_id, bot_id, run_id, reply_to_id, text, blocks_json, reactions_json, pinned, created_at FROM messages WHERE thread_id = ${t.id} ORDER BY seq ASC, created_at ASC".query_as<MessageRow>() ?? []
+        let lines: Vec<str> = []
+        lines.push("# Thread Export")
+        lines.push("")
+        for r in rows {
+            let speaker = if r.role == "user" { "You" } else { "Assistant" }
+            lines.push("**$speaker** (${r.created_at})")
+            lines.push("")
+            lines.push(r.text.clone())
+            lines.push("")
+        }
+        let md = std.text.join(lines, "\n")
+        return .Some(rpc_ok("{\"markdown\":${j_quote(md)}}"))
+    }
+
+    if path == "threads/head" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("{\"threadId\":null,\"cursor\":0,\"updatedAt\":null}"))
+        }
+        return .Some(rpc_ok("{\"threadId\":${j_quote(t.id)},\"cursor\":${t.cursor},\"updatedAt\":${j_quote(t.updated_at)}}"))
+    }
+
+    if path == "threads/diagnose" {
+        let .Some(t) = resolve_thread_from_input(ctx, input) else {
+            return .Some(rpc_ok("{\"ok\":true,\"threadId\":null,\"messageCount\":0,\"activeRuns\":0}"))
+        }
+        let msg_count = sql"SELECT count(*) FROM messages WHERE thread_id = ${t.id}".scalar<i64>() ?? 0
+        let active_count = sql"SELECT count(*) FROM runs WHERE thread_id = ${t.id} AND status = 'running'".scalar<i64>() ?? 0
+        return .Some(rpc_ok("{\"ok\":true,\"threadId\":${j_quote(t.id)},\"cursor\":${t.cursor},\"messageCount\":$msg_count,\"activeRuns\":$active_count}"))
+    }
+
+    if path == "threads/codeModeActivity" {
+        return .Some(rpc_ok("{\"activities\":[],\"running\":false}"))
+    }
+
+    if path.starts_with("threads/nativeCalendar") {
+        return .Some(rpc_ok("{\"ok\":true,\"events\":[]}"))
+    }
+
+    if path == "runs/list" {
+        let filter = j_str(input, "filter").trim().lower()
+        let rows = if filter == "active" {
+            sql"SELECT r.id AS run_id, t.bot_id AS bot_id, COALESCE(b.name, '') AS bot_name, t.group_id AS group_id, COALESCE(g.name, '') AS group_name, r.status AS status, r.updated_at AS updated_at FROM runs r JOIN threads t ON t.id = r.thread_id LEFT JOIN bots b ON b.id = t.bot_id LEFT JOIN groups g ON g.id = t.group_id WHERE r.space_id = ${ctx.space_id} AND r.status = 'running' ORDER BY r.updated_at DESC LIMIT 50".query_as<RunListRow>() ?? []
+        } else {
+            sql"SELECT r.id AS run_id, t.bot_id AS bot_id, COALESCE(b.name, '') AS bot_name, t.group_id AS group_id, COALESCE(g.name, '') AS group_name, r.status AS status, r.updated_at AS updated_at FROM runs r JOIN threads t ON t.id = r.thread_id LEFT JOIN bots b ON b.id = t.bot_id LEFT JOIN groups g ON g.id = t.group_id WHERE r.space_id = ${ctx.space_id} ORDER BY r.updated_at DESC LIMIT 50".query_as<RunListRow>() ?? []
+        }
+        let items: Vec<str> = []
+        for r in rows {
+            items.push("{\"runId\":${j_quote(r.run_id)},\"botId\":${opt_str_json(r.bot_id)},\"botName\":${opt_str_json(r.bot_name)},\"groupId\":${opt_str_json(r.group_id)},\"groupName\":${opt_str_json(r.group_name)},\"status\":${j_quote(r.status)},\"updatedAt\":${j_quote(r.updated_at)}}")
+        }
+        return .Some(rpc_ok("{\"runs\":${join_json_array(items)}}"))
+    }
+
+    .None
+}

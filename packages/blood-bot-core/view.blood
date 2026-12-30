@@ -120,6 +120,14 @@ pub fn glass(mut v:ui.View<Msg>,s:bool,r:f32)->ui.StyleId {
     v.style(ui.Style {overlay:true,blocks_input:false,glass:.Pill,glass_rim:.Some(ui.GlassRim {width:0.8,glow:0.008,glow_spread:6.0,sheen:0.09,wash:0.002,corner:0.08}),shadow_blur:7.0,shadow_dy:2.0,shadow_alpha:if s {0.25} else {0.10},frost:1.0,radius:r,bg:.Some(tint),border_w:1.0,border:.Some(if s {ui.Color.srgb(255,255,255,0.12)} else {ui.Color.srgb(0,0,0,0.09)})})
 }
 
+pub fn sym(mut v: ui.View<Msg>, t: Theme, key: str, symbol: str, box_sz: f32, pt: f32, face: u8, color: ui.Color) {
+    if t.web {
+        text(mut v, key, symbol_glyph(symbol), pt, face, color)
+    } else {
+        v.system_symbol(key, symbol, box_sz, pt, face, .Color { color })
+    }
+}
+
 pub fn glyph(mut v:ui.View<Msg>,s:State,t:Theme,symbol:str) {
     let mode=if s.dark {"dark"} else {"light"}
     if s.symbols.lookup("$mode-$symbol") is .Some(id) {v.image("symbol",ui.Size {w:16.0,h:16.0},id)}
@@ -158,10 +166,10 @@ pub fn rail(mut v: ui.View<Msg>, s: State, t: Theme) {
         let folded=s.collapsed.contains(id)
         let section=v.open_row("space:$id",ui.Box {align:.Center,h:.Fixed(36.0),gap:7.0,style:v.style(ui.Style {radius:9.0,hover_bg:.Some(t.active)})})
         v.on_click(click(if id==s.space {"fold:$id"} else {"space:$id"},name))
-        v.system_symbol("lock",if get(row,"shared").as_bool() ?? false {"person.2"} else {"lock"},16.0,12.0,0,.Color {color:t.ink})
+        if !t.web { v.system_symbol("lock",if get(row,"shared").as_bool() ?? false {"person.2"} else {"lock"},16.0,12.0,0,.Color {color:t.ink}) }
         text(mut v,"name",name,13.0,2,t.ink)
         v.space()
-        v.system_symbol("chevron",if folded {"chevron.right"} else {"chevron.down"},16.0,10.0,1,.Color {color:t.muted})
+        sym(mut v,t,"chevron",if folded {"chevron.right"} else {"chevron.down"},16.0,12.0,1,t.muted)
         v.end(move section)
         if folded {continue}
         let bots=get(row,"bots")
@@ -179,7 +187,7 @@ pub fn rail(mut v: ui.View<Msg>, s: State, t: Theme) {
                 let label=field(sections.at(k-2) ?? .Null,"name")
                 let group=v.open_row("section:$target",ui.Box {h:.Fixed(32.0),gap:8.0,align:.Center})
                 v.on_click(click("fold:$target",label))
-                v.system_symbol("folder","folder",16.0,14.0,0,.Color {color:t.muted})
+                sym(mut v,t,"folder","folder",16.0,13.0,0,t.muted)
                 text(mut v,"label",elide(mut v,label,width-82.0,13.0),13.0,1,t.muted)
                 v.end(move group)
                 if s.collapsed.contains(target) {continue}
@@ -205,9 +213,9 @@ pub fn rail(mut v: ui.View<Msg>, s: State, t: Theme) {
             else if j<bots.len() {portrait(mut v,s,bot,size)}
             else {group_face(mut v,s,bots,get(bot,"members"),size)}
             let words=v.open_col("summary",ui.Box {gap:4.0})
-            let titlebar=v.open_row("titlebar",ui.Box {align:.Center})
-            if pinned {v.system_symbol("pin","pin.fill",14.0,10.0,0,.Color {color:t.muted})}
-            text(mut v,"name",elide(mut v,title,width-(if pinned {174.0} else {160.0}),13.0),13.0,if get(bot,"unread").as_bool() ?? false {2} else {1},t.ink)
+            let titlebar=v.open_row("titlebar",ui.Box {align:.Center,gap:4.0})
+            if pinned && !t.web {v.system_symbol("pin","pin.fill",14.0,10.0,0,.Color {color:t.muted})}
+            text(mut v,"name",elide(mut v,title,width-(if pinned && !t.web {174.0} else {160.0}),13.0),13.0,if get(bot,"unread").as_bool() ?? false {2} else {1},t.ink)
             v.space()
             if show_actions {menu_chat_button(mut v,t,bid,title)}
             else {text(mut v,"time",s.stamps.lookup(bid) ?? "",12.0,0,t.muted)}

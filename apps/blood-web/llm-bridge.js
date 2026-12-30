@@ -233,7 +233,7 @@ window.addEventListener('pointerdown', e => {
 }, true)
 
 function isLightMode() {
-  return !!document.querySelector('#access button[aria-label="Rail: Dark Mode"], #access button[aria-label="Dark Mode"]')
+  return !document.getElementById('surface')?.classList.contains('dark')
 }
 
 function closeConnectModal() {

@@ -24,6 +24,8 @@ if [[ -f "../blood-bot/assets/icon-macos.png" ]]; then
   cp "../blood-bot/assets/icon-macos.png" dist/icon-macos.png
 fi
 cp index.html dist/index.html
+cp llm-bridge.js dist/llm-bridge.js
+cp _headers dist/_headers
 
 ls -lh dist/surface.wasm
 gzip -c dist/surface.wasm | wc -c | awk '{printf "Gzipped surface.wasm: %.2f KiB\n", $1/1024}'

@@ -1,0 +1,37 @@
+{
+  "routes": [
+    {
+      "routePath": "/api/oauth/chatgpt/poll",
+      "mountPath": "/api/oauth/chatgpt",
+      "method": "POST",
+      "module": [
+        "api/oauth/chatgpt/poll.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/oauth/chatgpt/start",
+      "mountPath": "/api/oauth/chatgpt",
+      "method": "POST",
+      "module": [
+        "api/oauth/chatgpt/start.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/oauth/claude/exchange",
+      "mountPath": "/api/oauth/claude",
+      "method": "POST",
+      "module": [
+        "api/oauth/claude/exchange.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/llm",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/llm.js:onRequestPost"
+      ]
+    }
+  ],
+  "baseURL": "/"
+}

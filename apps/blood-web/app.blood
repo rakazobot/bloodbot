@@ -9,6 +9,7 @@ pub struct Model {
     pub db_handle: u64 = 0u64,
     pub signed_in: bool = false,
     pub dark: bool = true,
+    pub llm_connected: bool = false,
     pub tab: str = "chat",
     pub active_bot: str = "scout",
     pub active_bot_name: str = "Scout",
@@ -369,6 +370,17 @@ priv fn draw_rail(mut v: ui.View<Msg>, m: Model, t: Theme) {
     }
 
     v.space()
+
+    // Bottom Connect AI button (opens BYOK / ChatGPT / Claude sign-in modal)
+    let ai_lbl = if m.llm_connected { "Rail: Models (connected)" } else { "Rail: Models" }
+    let ast = v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0),
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
+        hover_bg: .Some(t.active),
+        radius: 10.0,
+        pad: ui.Insets.zero(),
+    })
+    v.button_box("rail-models", ai_lbl, .Fixed(38.0), .Fixed(38.0), ast, Msg { key: "noop" })
 
     // Bottom theme toggle icon
     let theme_lbl = if m.dark { "Rail: Light Mode" } else { "Rail: Dark Mode" }
@@ -779,7 +791,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         if !text.is_empty() {
             m.draft = ""
             if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
-                db_send_message(mut db, m.active_bot, m.active_bot_name, text)
+                db_send_message(mut db, m.active_bot, m.active_bot_name, text, m.llm_connected)
                 std.hot.box_put<bsqlite.Database>(m.db_handle, move db)
                 refresh_all(mut m)
             }

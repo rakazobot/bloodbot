@@ -136,3 +136,26 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
     let len = out.len()
     s.surface.copy_surfaces(mut out[0u64..len])
 }
+
+@export("set_llm_active")
+pub fn set_llm_active(handle: u64, active: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    s.model.llm_connected = active
+    true
+}
+
+@export("set_llm_reply")
+pub fn set_llm_reply(handle: u64, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    let reply = std.text.from_utf8_slice(data) ?? ""
+    if reply.is_empty() { return false }
+    if std.hot.try_box_take<bsqlite.Database>(s.model.db_handle) is .Some(db) {
+        db_replace_last_bot_message(mut db, s.model.active_bot, reply)
+        std.hot.box_put<bsqlite.Database>(s.model.db_handle, move db)
+        refresh_all(mut s.model)
+        return true
+    }
+    false
+}

@@ -111,7 +111,11 @@ if (command === "sync" || command === "setup" || command === "parity") {
 }
 if (command === "parity") {
 	copyFileSync("scripts/parity.mts", ws + "/parity.mts");
-	tsx("parity.mts");
+	execFileSync("pnpm", ["exec", "tsx", "parity.mts"], {
+		cwd: ws,
+		stdio: "inherit",
+		env: { ...process.env, BLOODBOT_ROOT: root },
+	});
 }
 const build = (...args) => work("bash", "apps/blood-bot/build.sh", ...args);
 if (["build", "dev", "benchmark"].includes(command)) build();

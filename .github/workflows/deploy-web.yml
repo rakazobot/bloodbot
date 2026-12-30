@@ -1,0 +1,29 @@
+name: Deploy Blood Bot Web (Cloudflare Pages)
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/blood-web/**"
+      - "apps/blood-bot/assets/icon*.png"
+      - ".github/workflows/deploy-web.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM, LLD & Blood
+        run: |
+          brew install llvm lld
+          curl -fsSL https://bloodlang.org/install.sh | sh
+      - name: Build apps/blood-web (Wasm)
+        run: bash apps/blood-web/build.sh
+      - name: Deploy to Cloudflare Pages (blood.rakazo.com)
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: apps/blood-web
+          command: pages deploy dist --project-name=bloodbot-web --branch=main

@@ -175,6 +175,68 @@ for (const [group, routes] of [...byGroup.entries()].sort((a, b) =>
 }
 
 writeFileSync("test-report/electron-gaps.md", sections.join("\n"));
+
+// Also score apps/blood-api (backend RPC coverage) and apps/blood-web (browser Wasm surface)
+// when BLOODBOT_ROOT (or local apps/blood-api) is present.
+const repoRoot = process.env.BLOODBOT_ROOT || ".";
+const apiDir = repoRoot + "/apps/blood-api";
+const apiCovered = new Set<string>();
+if (existsSync(apiDir)) {
+	const apiSource = readdirSync(apiDir)
+		.filter((f) => f.endsWith(".blood") && !f.includes("test"))
+		.map((f) => readFileSync(apiDir + "/" + f, "utf8"))
+		.join("\n");
+	for (const path of paths) {
+		if (apiSource.includes('"' + path + '"') || apiSource.includes('"/rpc/' + path + '"')) {
+			apiCovered.add(path);
+		}
+	}
+}
+const apiMissing = paths.filter((p) => !apiCovered.has(p));
+const apiRendererCovered = [...sites.keys()].filter((p) => apiCovered.has(p));
+
+const webDir = repoRoot + "/apps/blood-web";
+const webFeatures: Record<string, boolean> = {};
+if (existsSync(webDir)) {
+	const webSource = readdirSync(webDir)
+		.filter((f) => f.endsWith(".blood") || f.endsWith(".js"))
+		.map((f) => readFileSync(webDir + "/" + f, "utf8"))
+		.join("\n");
+	webFeatures["Spaces & Bots"] = webSource.includes("db_list_bots");
+	webFeatures["Chat & Markdown"] = webSource.includes("draw_md_body");
+	webFeatures["New Bot Dialog"] = webSource.includes("draw_new_bot_dialog");
+	webFeatures["Lists"] = webSource.includes("draw_lists");
+	webFeatures["Vault"] = webSource.includes("draw_vault");
+	webFeatures["Routines"] = webSource.includes("draw_routines");
+	webFeatures["BYOK & OAuth (OpenRouter/OpenAI/Anthropic/ChatGPT/Claude)"] =
+		webSource.includes("openConnectModal");
+}
+
+const summaryLines = [
+	"# BloodBot Parity Summary",
+	"",
+	"| Surface | Contract RPCs | Direct Webapp Routes | Gaps |",
+	"| --- | --- | --- | --- |",
+	`| \`apps/blood-bot\` (native client) | ${covered.size}/${paths.length} | ${sites.size - candidates.length}/${sites.size} | ${candidates.length} |`,
+	...(apiCovered.size
+		? [
+				`| \`apps/blood-api\` (pure-Blood backend) | ${apiCovered.size}/${paths.length} | ${apiRendererCovered.length}/${sites.size} | ${sites.size - apiRendererCovered.length} |`,
+			]
+		: []),
+	"",
+	...(Object.keys(webFeatures).length
+		? [
+				"## `apps/blood-web` (Browser Wasm Edition)",
+				"",
+				...Object.entries(webFeatures).map(
+					([name, ok]) => `- [${ok ? "x" : " "}] ${name}`,
+				),
+				"",
+			]
+		: []),
+];
+writeFileSync("test-report/parity-summary.md", summaryLines.join("\n"));
+
 writeFileSync(
 	"test-report/routes.json",
 	JSON.stringify(
@@ -182,6 +244,9 @@ writeFileSync(
 			paths,
 			covered: [...covered].sort(),
 			missing,
+			apiCovered: [...apiCovered].sort(),
+			apiMissing,
+			webFeatures,
 			rendererCalls: Object.fromEntries(sites),
 			candidates,
 			byGroup: Object.fromEntries(byGroup),
@@ -191,12 +256,11 @@ writeFileSync(
 	),
 );
 console.log(
-	candidates.length,
-	"candidate gaps across",
-	sites.size,
-	"direct renderer routes (" +
-		covered.size +
-		"/" +
-		paths.length +
-		" total contract RPCs). See test-report/electron-gaps.md.",
+	`blood-bot: ${covered.size}/${paths.length} RPCs (${sites.size - candidates.length}/${sites.size} webapp routes, ${candidates.length} gaps)`,
 );
+if (apiCovered.size) {
+	console.log(
+		`blood-api: ${apiCovered.size}/${paths.length} RPCs (${apiRendererCovered.length}/${sites.size} webapp routes, ${sites.size - apiRendererCovered.length} gaps)`,
+	);
+}
+console.log("See test-report/electron-gaps.md and test-report/parity-summary.md.");

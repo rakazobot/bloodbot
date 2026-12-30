@@ -170,23 +170,36 @@ pub fn db_list_messages(mut db: bsqlite.Database, bot_id: str) -> Vec<ChatMsg> {
     move out
 }
 
-pub fn db_send_message(mut db: bsqlite.Database, bot_id: str, bot_name: str, user_text: str) {
+pub fn db_send_message(mut db: bsqlite.Database, bot_id: str, bot_name: str, user_text: str, use_live_llm: bool) {
     provide { std.sys.Fs.Empty } {
         let _ = try db.exec_params(
             "INSERT INTO messages(bot_id, role, text) VALUES (?, 'user', ?)",
             [v_str(bot_id), v_str(user_text)]
         )
-        let lower = user_text.lower()
-        let reply = if lower.contains("code") || lower.contains("blood") || lower.contains("example") {
-            "Here is a snippet from **$bot_name**:\n\n```blood\npub fn greet(name: str) -> str {\n    \"Hello, $$name!\"\n}\n```\n\n- Zero runtime dependencies\n- Ready to drop into your workspace"
-        } else if lower.contains("table") || lower.contains("status") || lower.contains("footprint") {
-            "Current status from **$bot_name**:\n\n| Service | Footprint | Status |\n| --- | --- | --- |\n| Local API | 10.7 MiB RAM | Healthy |\n| Server API | 4.6 MiB RAM | Healthy |\n| Web Client | Single bundle | Healthy |"
+        let reply = if use_live_llm {
+            "Thinking…"
         } else {
-            "Got it — **$bot_name** noted: *\"$user_text\"*.\n\nLet me know if you want me to draft code, summarize into a table, or add a follow-up task."
+            let lower = user_text.lower()
+            if lower.contains("code") || lower.contains("blood") || lower.contains("example") {
+                "Here is a snippet from **$bot_name**:\n\n```blood\npub fn greet(name: str) -> str {\n    \"Hello, $$name!\"\n}\n```\n\n- Zero runtime dependencies\n- Ready to drop into your workspace"
+            } else if lower.contains("table") || lower.contains("status") || lower.contains("footprint") {
+                "Current status from **$bot_name**:\n\n| Service | Footprint | Status |\n| --- | --- | --- |\n| Local API | 10.7 MiB RAM | Healthy |\n| Server API | 4.6 MiB RAM | Healthy |\n| Web Client | Single bundle | Healthy |"
+            } else {
+                "Got it — **$bot_name** noted: *\"$user_text\"*.\n\nConnect an API key or sign in with ChatGPT/Claude from the bottom-left rail for live model replies."
+            }
         }
         let _ = try db.exec_params(
             "INSERT INTO messages(bot_id, role, text) VALUES (?, 'bot', ?)",
             [v_str(bot_id), v_str(reply)]
+        )
+    }
+}
+
+pub fn db_replace_last_bot_message(mut db: bsqlite.Database, bot_id: str, reply_text: str) {
+    provide { std.sys.Fs.Empty } {
+        let _ = try db.exec_params(
+            "UPDATE messages SET text = ? WHERE id = (SELECT max(id) FROM messages WHERE bot_id = ? AND role = 'bot')",
+            [v_str(reply_text), v_str(bot_id)]
         )
     }
 }

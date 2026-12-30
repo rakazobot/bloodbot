@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "packages/blood-bot-core/**"
+      - "packages/blood-api-core/**"
       - "apps/blood-web/**"
       - "apps/blood-bot/assets/icon*.png"
       - ".github/workflows/deploy-web.yml"
@@ -22,7 +24,6 @@ jobs:
           BLOODBOT_RELAY_URL: ${{ vars.BLOODBOT_RELAY_URL }}
         run: bash apps/blood-web/build.sh
       - name: Deploy static bundle to Cloudflare Pages
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

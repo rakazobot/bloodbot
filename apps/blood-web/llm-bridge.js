@@ -1,7 +1,17 @@
-// Blood Bot Web — BYOK (OpenRouter / OpenAI / Anthropic) + ChatGPT/Claude OAuth bridge.
-// Keys & OAuth tokens stay strictly in the visitor's own browser (localStorage).
+// Blood Bot Web — BYOK (OpenRouter / OpenAI / Anthropic) + ChatGPT/Claude OAuth bridge
+// + IndexedDB persistence for the in-browser SQLite database.
+// Keys, OAuth tokens & SQLite data stay strictly in the visitor's own browser.
+
+// Work around iOS/WebKit WebGPU->2D drawImage compositing bug that blanks #labels text.
+const isAppleWebKit = (/AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|OPR/.test(navigator.userAgent)) || /iPad|iPhone|iPod/.test(navigator.userAgent)
+if (isAppleWebKit && 'gpu' in navigator) {
+  try { Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true }) } catch {}
+}
 
 const STORAGE_KEY = 'bloodbot_llm_v1'
+const IDB_NAME = 'bloodbot_sqlite_v1'
+const IDB_STORE = 'db'
+const IDB_KEY = 'main'
 const CLAUDE_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 const CLAUDE_REDIRECT_URI = 'https://platform.claude.com/oauth/code/callback'
 const CLAUDE_SCOPES = 'org:create_api_key user:profile user:inference'
@@ -24,6 +34,84 @@ let wasmExports = null
 let surfaceHandle = null
 let chatgptPollTimer = null
 let claudePkce = null
+let saveDbTimer = null
+
+function openIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { resolve(null); return }
+    const req = indexedDB.open(IDB_NAME, 1)
+    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE) }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+async function idbGetDb() {
+  try {
+    const db = await openIdb()
+    if (!db) return null
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly')
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY)
+      req.onsuccess = () => resolve(req.result instanceof Uint8Array ? req.result : null)
+      req.onerror = () => reject(req.error)
+    })
+  } catch { return null }
+}
+
+async function idbPutDb(bytes) {
+  try {
+    const db = await openIdb()
+    if (!db) return
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).put(bytes, IDB_KEY)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {}
+}
+
+function persistDbNow() {
+  if (!wasmExports || surfaceHandle === null || !wasmExports.export_db_len || !wasmExports.export_db) return
+  try {
+    const len = wasmExports.export_db_len(surfaceHandle) >>> 0
+    if (len < 100) return
+    const ptr = wasmExports.blood_alloc(len, 16) >>> 0
+    if (!ptr) return
+    try {
+      const wrote = wasmExports.export_db(surfaceHandle, ptr, len) >>> 0
+      if (wrote >= 100) {
+        const copy = new Uint8Array(wasmExports.memory.buffer, ptr, wrote).slice()
+        idbPutDb(copy)
+      }
+    } finally {
+      wasmExports.blood_free(ptr, len)
+    }
+  } catch {}
+}
+
+function schedulePersistDb() {
+  if (saveDbTimer) clearTimeout(saveDbTimer)
+  saveDbTimer = setTimeout(persistDbNow, 450)
+}
+
+async function restoreDbFromIdb() {
+  if (!wasmExports || surfaceHandle === null || !wasmExports.import_db) return
+  const saved = await idbGetDb()
+  if (!saved || saved.length < 100) return
+  const ptr = wasmExports.blood_alloc(saved.length, 16) >>> 0
+  if (!ptr) return
+  try {
+    new Uint8Array(wasmExports.memory.buffer, ptr, saved.length).set(saved)
+    if (wasmExports.import_db(surfaceHandle, ptr, saved.length)) {
+      pokeSurface()
+      setTimeout(pokeSurface, 60)
+    }
+  } finally {
+    wasmExports.blood_free(ptr, saved.length)
+  }
+}
 
 function loadConfig() {
   try {
@@ -72,6 +160,7 @@ function deliverReply(text) {
   }
   pokeSurface()
   setTimeout(pokeSurface, 60)
+  schedulePersistDb()
 }
 
 // Intercept WebAssembly.instantiate BEFORE host.js loads so we capture exports & handle
@@ -87,7 +176,10 @@ WebAssembly.instantiate = async function (source, imports) {
       open_surface: (...args) => {
         const h = origOpen(...args)
         surfaceHandle = h
-        setTimeout(syncWasmActive, 0)
+        setTimeout(() => {
+          syncWasmActive()
+          restoreDbFromIdb()
+        }, 0)
         return h
       },
     })
@@ -413,10 +505,25 @@ function openConnectModal() {
   }
 }
 
+function updateFabVisibility() {
+  const fab = document.getElementById('bb-ai-fab')
+  if (!fab) return
+  const mobileSidebarOpen = window.innerWidth < 600 && !!document.querySelector('#access button[aria-label^="Personal"]')
+  fab.style.display = mobileSidebarOpen ? 'none' : 'inline-flex'
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   const fab = document.getElementById('bb-ai-fab')
   if (fab) fab.onclick = () => openConnectModal()
   syncWasmActive()
+  updateFabVisibility()
+  const surface = document.getElementById('surface')
+  if (surface) {
+    new MutationObserver(updateFabVisibility).observe(surface, { childList: true, subtree: true, attributes: true })
+  }
+  window.addEventListener('resize', updateFabVisibility)
+  window.addEventListener('pointerup', () => { schedulePersistDb(); setTimeout(updateFabVisibility, 80) }, true)
+  window.addEventListener('keyup', () => schedulePersistDb(), true)
 })
 
 window.addEventListener('keydown', e => {

@@ -247,7 +247,7 @@ pub fn rail(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.end(move fade)
     let top=v.open_col("top",ui.Box {pad:ui.Insets.xy(12.0,8.0),gap:8.0})
     let actions=v.open_row("actions",ui.Box {gap:4.0,align:.Center})
-    if width>260.0 {v.rect("inset",ui.Box {w:.Fixed(76.0),h:.Fixed(1.0)})}
+    if !t.web && width>260.0 {v.rect("inset",ui.Box {w:.Fixed(76.0),h:.Fixed(1.0)})}
     glass_icon(mut v,s,t,"sidebar","Hide sidebar","sidebar.left")
     v.space()
     glass_icon(mut v,s,t,"search","Find a chat","magnifyingglass")

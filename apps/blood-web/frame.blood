@@ -341,3 +341,50 @@ pub fn set_llm_reply(handle: u64, data: [u8]) -> bool {
     }
     ok
 }
+
+@export("export_db_len")
+pub fn export_db_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    s.db_image.len().to_u32()
+}
+
+@export("export_db")
+pub fn export_db(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    let n = std.num.min(out.len(), s.db_image.len())
+    for i in 0u64..n { out[i] = s.db_image[i] }
+    n.to_u32()
+}
+
+@export("import_db")
+pub fn import_db(handle: u64, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    if data.len() < 100u64 { return false }
+    let img: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() { img.push(data[i]) }
+    let rng = s.rng_box
+    let ok = false
+    let _ = try {
+        provide {
+            std.sys.Clock.Fixed,
+            WebRandom(rng),
+            sql.sqlite.OpenBytes(move img, sql.sqlite.MemoryOptions {}),
+            bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: false }),
+            bloodapi_core.NoopEventBus,
+            bloodapi_core.DemoLlmSvc,
+        } {
+            s.state.signed = false
+            s.state.out.clear()
+            s.state.pending.clear()
+            s.state.pending.push(bloodbot_core.Event { action: "demo", value: "", status: 0 })
+            let _ = pump_with_db(mut s)
+            if s.state.signed { s.state.connected = true }
+            s.surface.win.invalidate()
+            ok = true
+        }
+    }
+    ok
+}

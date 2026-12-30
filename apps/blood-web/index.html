@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <meta name="bloodbot-relay" content="__BLOODBOT_RELAY_URL__" />
   <title>Blood Bot</title>
   <link rel="icon" type="image/png" href="./icon.png" />
@@ -25,7 +25,7 @@
     #surface {
       position: relative;
       width: 100vw;
-      height: 100vh;
+      height: 100dvh;
     }
     #surface:has(#access button[aria-label="Dark Mode"]),
     #surface:has(#access button[aria-label="Rail: Dark Mode"]) {
@@ -191,7 +191,7 @@
     <div id="access"></div>
   </div>
   <!-- llm-bridge.js wraps WebAssembly.instantiate before host.js loads -->
-  <script type="module" src="./llm-bridge.js?v=7"></script>
+  <script type="module" src="./llm-bridge.js?v=8"></script>
   <!-- host.js automatically calls start() when #surface exists -->
   <script type="module" src="./js/host.js"></script>
 </body>

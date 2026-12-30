@@ -17,6 +17,10 @@
 		"api:build": "cd apps/blood-api && mkdir -p build && blood build -o build/blood-api",
 		"api:dev": "cd apps/blood-api && ./build/blood-api --demo --port 3100 --db ./bloodbot.db",
 		"web:build": "bash apps/blood-web/build.sh",
-		"web:serve": "cd apps/blood-web/dist && python3 -m http.server 4173 --bind 127.0.0.1"
+		"web:serve": "cd apps/blood-web/dist && python3 -m http.server 4173 --bind 127.0.0.1",
+		"web:e2e": "node apps/blood-web/e2e/run.mjs"
+	},
+	"devDependencies": {
+		"playwright-core": "^1.66.1"
 	}
 }

@@ -11,6 +11,7 @@ pub struct Model {
     pub dark: bool = true,
     pub llm_connected: bool = false,
     pub tab: str = "chat",
+    pub mobile_show_bots: bool = false,
     pub active_bot: str = "scout",
     pub active_bot_name: str = "Scout",
     pub active_bot_title: str = "Research & Ops",
@@ -76,143 +77,19 @@ pub fn close_model_db(db_handle: u64) {
     }
 }
 
-@derive(Copy)
-priv struct Theme {
-    dark: bool,
-    bg: ui.Color,
-    sidebar: ui.Color,
-    raised: ui.Color,
-    active: ui.Color,
-    user: ui.Color,
-    input_bg: ui.Color,
-    ink: ui.Color,
-    muted: ui.Color,
-    line: ui.Color,
-    red: ui.Color,
-}
-
-priv fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            dark: true,
-            bg: ui.Color.srgb(16, 16, 18, 1.0),
-            sidebar: ui.Color.srgb(24, 24, 27, 1.0),
-            raised: ui.Color.srgb(35, 35, 39, 1.0),
-            active: ui.Color.srgb(46, 46, 52, 1.0),
-            user: ui.Color.srgb(58, 58, 66, 1.0),
-            input_bg: ui.Color.srgb(30, 30, 35, 1.0),
-            ink: ui.Color.srgb(245, 245, 247, 1.0),
-            muted: ui.Color.srgb(156, 156, 166, 1.0),
-            line: ui.Color.srgb(48, 48, 54, 1.0),
-            red: ui.Color.srgb(220, 38, 38, 1.0),
-        }
-    } else {
-        Theme {
-            dark: false,
-            bg: ui.Color.srgb(255, 255, 255, 1.0),
-            sidebar: ui.Color.srgb(245, 245, 247, 1.0),
-            raised: ui.Color.srgb(240, 240, 243, 1.0),
-            active: ui.Color.srgb(229, 229, 234, 1.0),
-            user: ui.Color.srgb(228, 228, 233, 1.0),
-            input_bg: ui.Color.srgb(242, 242, 245, 1.0),
-            ink: ui.Color.srgb(23, 23, 26, 1.0),
-            muted: ui.Color.srgb(111, 111, 120, 1.0),
-            line: ui.Color.srgb(228, 228, 233, 1.0),
-            red: ui.Color.srgb(220, 38, 38, 1.0),
-        }
-    }
-}
-
-priv fn bot_color(name: str) -> ui.Color {
-    match name {
-        "blue" => ui.Color.srgb(59, 130, 246, 1.0),
-        "violet" => ui.Color.srgb(139, 92, 246, 1.0),
-        "red" => ui.Color.srgb(220, 38, 38, 1.0),
-        "cyan" => ui.Color.srgb(6, 182, 212, 1.0),
-        "orange" => ui.Color.srgb(249, 115, 22, 1.0),
-        "green" => ui.Color.srgb(34, 197, 94, 1.0),
-        _ => ui.Color.srgb(148, 163, 184, 1.0),
-    }
-}
-
-priv fn fill(mut v: ui.View<Msg>, c: ui.Color, r: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(c), radius: r })
-}
-
-priv fn txt(mut v: ui.View<Msg>, key: str, s: str, pt: f32, face: u8, c: ui.Color) {
-    let font = ui.Font.sized(pt, face)
-    let w = v.measure_text(s, font) * 1.16 + 8.0
-    v.text_box(key, s, .Fixed(w), .Hug, v.style(ui.Style { font, color: .Some(c) }))
-}
-
-priv fn draw_logo(mut v: ui.View<Msg>, size: f32) {
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(0.0, 0),
-        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
-        radius: size * 0.22,
-        pad: ui.Insets.zero(),
-    })
-    v.button_box("logo", "Blood Bot logo", .Fixed(size), .Fixed(size), st, Msg { key: "noop" })
-}
-
-priv fn pill_btn(mut v: ui.View<Msg>, t: Theme, key: str, label: str, primary: bool, min_w: f32 = 0.0) {
-    let bg = if primary { t.red } else { t.raised }
-    let fg = if primary { ui.Color.srgb(255, 255, 255, 1.0) } else { t.ink }
-    let font = ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
-    let calc_w = v.measure_text(label, font) * 1.2 + 28.0
-    let w = if calc_w < min_w { min_w } else { calc_w }
-    let st = v.style(ui.Style {
-        bg: .Some(bg),
-        hover_bg: .Some(if primary { ui.Color.srgb(185, 28, 28, 1.0) } else { t.active }),
-        radius: 10.0,
-        pad: ui.Insets.xy(10.0, 8.0),
-        border: if primary { .None } else { .Some(t.line) },
-        border_w: if primary { 0.0 } else { 1.0 },
-    })
-    let row = v.open_row(key, ui.Box { w: .Fixed(w), align: .Center, justify: .Center, style: st })
-    v.on_click(Msg { key: key.clone(), value: label.clone() })
-    v.text_box("lbl", label, .Fill, .Hug, v.style(ui.Style { font, color: .Some(fg), text_align: .Some(.Center) }))
-    v.end(move row)
-}
-
-priv fn icon_btn(mut v: ui.View<Msg>, t: Theme, key: str, label: str, symbol: str) {
-    let st = v.style(ui.Style {
-        bg: .Some(t.raised),
-        hover_bg: .Some(t.active),
-        radius: 10.0,
-        border: .Some(t.line),
-        border_w: 1.0,
-    })
-    let row = v.open_row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st })
-    v.on_click(Msg { key: key.clone(), value: label.clone() })
-    v.text_box("sym", symbol, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
-    v.end(move row)
-}
-
-priv fn field_style(mut v: ui.View<Msg>, t: Theme, pt: f32, face: u8, radius: f32) -> ui.StyleId {
-    v.style(ui.Style {
-        font: ui.Font.sized(pt, face),
-        bg: .Some(t.input_bg),
-        color: .Some(t.ink),
-        radius,
-        border: .Some(t.line),
-        border_w: 1.0,
-        pad: ui.Insets.xy(12.0, 8.0),
-    })
-}
-
 priv fn strip_md_inline(s: str) -> str {
     s.replace("**", "").replace("`", "").replace("*", "")
 }
 
 priv fn wrap_text(text: str, max_chars: u64) -> Vec<str> {
+    let limit = if max_chars < 18u64 { 18u64 } else { max_chars }
     let out: Vec<str> = []
     let words = text.split(" ")
     let cur = ""
     for w in words {
         if cur.is_empty() {
             cur = w.clone()
-        } else if cur.len() + 1 + w.len() <= max_chars {
+        } else if cur.len() + 1 + w.len() <= limit {
             cur.push(" ")
             cur.push(w)
         } else {
@@ -229,21 +106,15 @@ priv fn wrap_text(text: str, max_chars: u64) -> Vec<str> {
 priv fn draw_wrapped_text(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, c: ui.Color, max_chars: u64) {
     let lines = wrap_text(text, max_chars)
     let col = v.open_col(key, ui.Box { gap: 2.0 })
-    let st = v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(c), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
     for li in 0..lines.len() {
-        let tf = ui.TextField { read_only: true, value: lines[li].clone() }
-        v.text_field(
-            "l$li",
-            "",
-            tf,
-            ui.FieldSpec { h: .Fixed(pt + 6.0), style: st },
-            |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } },
-        )
+        ui_readonly_line(mut v, "l$li", "", lines[li].clone(), pt, face, c, pt + 6.0)
     }
     v.end(move col)
 }
 
-priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str) {
+priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str, bubble_w: f32) {
+    let chars_f = (bubble_w - 32.0) / 7.8
+    let max_chars = if chars_f < 22.0 { 22u64 } else { chars_f.to_u64() }
     let lines = body.split("\n")
     let in_code = false
     let code_lang = ""
@@ -259,24 +130,16 @@ priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str) {
                 code_buf.clear()
             } else {
                 in_code = false
-                let card = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 5.0) })
+                let card = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 4.0) })
                 let box = v.open_col("code", ui.Box {
-                    style: v.style(ui.Style { bg: .Some(t.bg), radius: 10.0, border: .Some(t.line), border_w: 1.0, clip_children: true }),
+                    style: v.style(ui.Style { bg: .Some(t.bg), radius: CTRL_R, border: .Some(t.line), border_w: 1.0, clip_children: true }),
                 })
-                let hdr = v.open_row("hdr", ui.Box { pad: ui.Insets.xy(12.0, 6.0), style: fill(mut v, t.active, 0.0) })
-                txt(mut v, "lang", if code_lang.is_empty() { "code" } else { code_lang.clone() }, 11.5, ui.FACE_SEMIBOLD, t.muted)
+                let hdr = v.open_row("hdr", ui.Box { pad: ui.Insets.xy(12.0, 6.0), style: ui_fill(mut v, t.active, 0.0) })
+                ui_text(mut v, "lang", if code_lang.is_empty() { "code" } else { code_lang.clone() }, 11.5, ui.FACE_SEMIBOLD, t.muted)
                 v.end(move hdr)
                 let cb = v.open_col("cb", ui.Box { pad: ui.Insets.xy(12.0, 10.0), gap: 2.0 })
-                let cst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.ink), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
                 for ci in 0..code_buf.len() {
-                    let tf = ui.TextField { read_only: true, value: code_buf[ci].clone() }
-                    v.text_field(
-                        "c$ci",
-                        "code-line",
-                        tf,
-                        ui.FieldSpec { h: .Fixed(18.0), style: cst },
-                        |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } },
-                    )
+                    ui_readonly_line(mut v, "c$ci", "code-line", code_buf[ci].clone(), 12.5, ui.FACE_MONO, t.ink, 18.0)
                 }
                 v.end(move cb)
                 v.end(move box)
@@ -305,14 +168,12 @@ priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str) {
             let trow = v.open_row_ix(i, ui.Box {
                 gap: 8.0,
                 pad: ui.Insets.xy(10.0, 7.0),
-                style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0 }),
+                style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 8.0 }),
             })
             for ci in 0..cells.len() {
                 let cbox = v.open_col_ix(ci, ui.Box { w: .Fill })
                 let tface = if i == 2 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-                let cst = v.style(ui.Style { font: ui.Font.sized(12.5, tface), color: .Some(t.ink), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
-                let tf = ui.TextField { read_only: true, value: cells[ci].clone() }
-                v.text_field("cell", "", tf, ui.FieldSpec { h: .Fixed(18.0), style: cst }, |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } })
+                ui_readonly_line(mut v, "cell", "", cells[ci].clone(), 12.5, tface, t.ink, 18.0)
                 v.end(move cbox)
             }
             v.end(move trow)
@@ -320,30 +181,30 @@ priv fn draw_md_body(mut v: ui.View<Msg>, t: Theme, body: str) {
         }
         if trimmed.starts_with("- ") {
             let lrow = v.open_row_ix(i, ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 2.0) })
-            txt(mut v, "bul", "•", 14.0, ui.FACE_BOLD, t.red)
-            draw_wrapped_text(mut v, "li", strip_md_inline(trimmed[2..trimmed.len()].clone()), 14.0, ui.FACE_REGULAR, t.ink, 62u64)
+            ui_text(mut v, "bul", "•", 14.0, ui.FACE_BOLD, t.red)
+            draw_wrapped_text(mut v, "li", strip_md_inline(trimmed[2..trimmed.len()].clone()), 14.0, ui.FACE_REGULAR, t.ink, if max_chars > 4u64 { max_chars - 4u64 } else { max_chars })
             v.end(move lrow)
             continue
         }
         let face = if trimmed.starts_with("**") && trimmed.ends_with("**") { ui.FACE_BOLD } else { ui.FACE_REGULAR }
-        draw_wrapped_text(mut v, "p$i", strip_md_inline(line), 14.0, face, t.ink, 66u64)
+        draw_wrapped_text(mut v, "p$i", strip_md_inline(line), 14.0, face, t.ink, max_chars)
     }
 }
 
 priv fn draw_login(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let root = v.open_col("login", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 18.0, style: fill(mut v, t.bg, 0.0) })
-    draw_logo(mut v, 76.0)
+    let root = v.open_col("login", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 18.0, style: ui_fill(mut v, t.bg, 0.0) })
+    ui_logo(mut v, 76.0)
     v.text_box("title", "Blood Bot", .Fixed(220.0), .Hug, v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
-    let btns = v.open_row("actions", ui.Box { w: .Hug, gap: 12.0, pad: ui.Insets.xy(0.0, 6.0) })
-    pill_btn(mut v, t, "signin", "Launch Demo", true, 160.0)
-    pill_btn(mut v, t, "theme", if m.dark { "Light Mode" } else { "Dark Mode" }, false, 120.0)
+    let btns = v.open_row("actions", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) })
+    ui_button(mut v, t, "signin", "Launch Demo", true, 152.0)
+    ui_button(mut v, t, "theme", if m.dark { "Light Mode" } else { "Dark Mode" }, false, 120.0)
     v.end(move btns)
     v.end(move root)
 }
 
 priv fn draw_rail(mut v: ui.View<Msg>, m: Model, t: Theme) {
     let rail = v.open_col("app-rail", ui.Box {
-        w: .Fixed(56.0),
+        w: .Fixed(RAIL_W),
         h: .Fill,
         align: .Center,
         gap: 8.0,
@@ -351,90 +212,86 @@ priv fn draw_rail(mut v: ui.View<Msg>, m: Model, t: Theme) {
         style: v.style(ui.Style { bg: .Some(t.sidebar), border: .Some(t.line), border_w: 1.0 }),
     })
 
-    // Top Red Rakazo logo
-    draw_logo(mut v, 32.0)
-    v.rect("div", ui.Box { w: .Fixed(28.0), h: .Fixed(1.0), style: fill(mut v, t.line, 0.0) })
+    ui_logo(mut v, 32.0)
+    v.rect("div", ui.Box { w: .Fixed(28.0), h: .Fixed(1.0), style: ui_fill(mut v, t.line, 0.0) })
 
-    // Vertical workspace sections (matching Rakazo AppRail)
     for pair in [("chat", "Chat"), ("lists", "Lists"), ("vault", "Vault"), ("routines", "Routines")] {
         let active = m.tab == pair.0
         let aria = if active { "Rail: ${pair.1} (active)" } else { "Rail: ${pair.1}" }
-        let st = v.style(ui.Style {
-            font: ui.Font.sized(0.0, 0),
-            bg: .Some(if active { t.red } else { ui.Color.srgb(0, 0, 0, 0.0) }),
-            hover_bg: .Some(if active { t.red } else { t.active }),
-            radius: 10.0,
-            pad: ui.Insets.zero(),
-        })
-        v.button_box("rail:${pair.0}", aria, .Fixed(38.0), .Fixed(38.0), st, Msg { key: "tab:${pair.0}" })
+        ui_rail_btn(mut v, t, "rail:${pair.0}", aria, active, "tab:${pair.0}")
     }
 
     v.space()
 
-    // Bottom Connect AI button (opens BYOK / ChatGPT / Claude sign-in modal)
     let ai_lbl = if m.llm_connected { "Rail: Models (connected)" } else { "Rail: Models" }
-    let ast = v.style(ui.Style {
-        font: ui.Font.sized(0.0, 0),
-        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
-        hover_bg: .Some(t.active),
-        radius: 10.0,
-        pad: ui.Insets.zero(),
-    })
-    v.button_box("rail-models", ai_lbl, .Fixed(38.0), .Fixed(38.0), ast, Msg { key: "noop" })
+    ui_rail_btn(mut v, t, "rail-models", ai_lbl, false, "noop")
 
-    // Bottom theme toggle icon
     let theme_lbl = if m.dark { "Rail: Light Mode" } else { "Rail: Dark Mode" }
-    let tst = v.style(ui.Style {
-        font: ui.Font.sized(0.0, 0),
-        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)),
-        hover_bg: .Some(t.active),
-        radius: 10.0,
-        pad: ui.Insets.zero(),
-    })
-    v.button_box("rail-theme", theme_lbl, .Fixed(38.0), .Fixed(38.0), tst, Msg { key: "theme" })
+    ui_rail_btn(mut v, t, "rail-theme", theme_lbl, false, "theme")
 
     v.end(move rail)
 }
 
-priv fn draw_sidebar(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let sb = v.open_col("sidebar", ui.Box {
-        w: .Fixed(272.0),
-        h: .Fill,
-        gap: 10.0,
-        pad: ui.Insets.xy(14.0, 14.0),
+priv fn draw_mobile_bar(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let bar = v.open_row("mobile-bar", ui.Box {
+        w: .Fill,
+        h: .Fixed(56.0),
+        align: .Center,
+        justify: .SpaceAround,
+        pad: ui.Insets.xy(6.0, 0.0),
         style: v.style(ui.Style { bg: .Some(t.sidebar), border: .Some(t.line), border_w: 1.0 }),
     })
+    for pair in [("chat", "Chat"), ("lists", "Lists"), ("vault", "Vault"), ("routines", "Routines")] {
+        let active = m.tab == pair.0
+        let aria = if active { "Rail: ${pair.1} (active)" } else { "Rail: ${pair.1}" }
+        ui_rail_btn(mut v, t, "mrail:${pair.0}", aria, active, "tab:${pair.0}")
+    }
+    let ai_lbl = if m.llm_connected { "Rail: Models (connected)" } else { "Rail: Models" }
+    ui_rail_btn(mut v, t, "mrail-models", ai_lbl, false, "noop")
+    let theme_lbl = if m.dark { "Rail: Light Mode" } else { "Rail: Dark Mode" }
+    ui_rail_btn(mut v, t, "mrail-theme", theme_lbl, false, "theme")
+    v.end(move bar)
+}
 
-    // Sidebar header (clean, matching Rakazo)
-    let top = v.open_row("brand", ui.Box { align: .Center, gap: 8.0 })
-    txt(mut v, "name", "Blood Bot", 15.5, ui.FACE_BOLD, t.ink)
+priv fn draw_bots_list(mut v: ui.View<Msg>, m: Model, t: Theme, mobile: bool) {
+    let sb = v.open_col("sidebar", ui.Box {
+        w: if mobile { .Fill } else { .Fixed(SIDEBAR_W) },
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.xy(14.0, 12.0),
+        style: v.style(ui.Style { bg: .Some(if mobile { t.bg } else { t.sidebar }), border: if mobile { .None } else { .Some(t.line) }, border_w: if mobile { 0.0 } else { 1.0 } }),
+    })
+
+    let top = v.open_row("brand", ui.Box { h: .Fixed(36.0), align: .Center, gap: 10.0 })
+    if mobile { ui_logo(mut v, 28.0) }
+    ui_text(mut v, "name", "Blood Bot", 16.0, ui.FACE_BOLD, t.ink)
     v.space()
-    icon_btn(mut v, t, "open-new-bot", "New bot", "+")
+    ui_icon_btn(mut v, t, "open-new-bot", "New bot", "+", 34.0)
     v.end(move top)
 
-    // Spaces & Bots list
     let list = v.open_scroll("bots", ui.Box { h: .Fill, gap: 6.0 })
     for si in 0..m.spaces.len() {
         let sp = m.spaces[si]
-        txt(mut v, "sp$si", sp.name, 11.5, ui.FACE_SEMIBOLD, t.muted)
+        ui_text(mut v, "sp$si", sp.name, 11.5, ui.FACE_SEMIBOLD, t.muted)
         for bi in 0..m.bots.len() {
             let b = m.bots[bi]
             if b.space_id != sp.id { continue }
-            let sel = m.tab == "chat" && m.active_bot == b.id
+            let sel = !mobile && m.tab == "chat" && m.active_bot == b.id
             let st = v.style(ui.Style {
                 bg: .Some(if sel { t.active } else { ui.Color.srgb(0, 0, 0, 0.0) }),
                 hover_bg: .Some(t.raised),
                 radius: 12.0,
-                pad: ui.Insets.xy(8.0, 8.0),
+                pad: ui.Insets.xy(10.0, 9.0),
             })
             let row = v.open_row("bot:${b.id}", ui.Box { align: .Center, gap: 10.0, style: st })
             v.on_click(Msg { key: "bot:${b.id}" })
-            v.rect("av", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: fill(mut v, bot_color(b.color), 15.0) })
+            v.rect("av", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: ui_fill(mut v, bot_color(b.color), 16.0) })
             let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
-            v.text_box("n", b.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
+            v.text_box("n", b.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
             let clean_prev = strip_md_inline(b.preview)
-            let prev = if clean_prev.len() > 26 { "${clean_prev[0..26]}…" } else if clean_prev.is_empty() { b.title.clone() } else { clean_prev }
-            v.text_box("p", prev, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            let max_prev = if mobile { 42u64 } else { 26u64 }
+            let prev = if clean_prev.len() > max_prev { "${clean_prev[0..max_prev]}…" } else if clean_prev.is_empty() { b.title.clone() } else { clean_prev }
+            v.text_box("p", prev, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) }))
             v.end(move info)
             v.end(move row)
         }
@@ -444,6 +301,7 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, m: Model, t: Theme) {
 }
 
 priv fn draw_new_bot_dialog(mut v: ui.View<Msg>, m: Model, t: Theme) {
+    let dlg_w = std.num.min(420.0f32, std.num.max(280.0f32, v.width() - 28.0))
     let shade = v.open_col("shade", ui.Box {
         h: .Fill,
         align: .Center,
@@ -454,34 +312,33 @@ priv fn draw_new_bot_dialog(mut v: ui.View<Msg>, m: Model, t: Theme) {
     v.on_click(Msg { key: "close-new-bot" })
 
     let dlg = v.open_col("dialog", ui.Box {
-        w: .Fixed(420.0),
-        gap: 16.0,
-        pad: ui.Insets.xy(24.0, 22.0),
+        w: .Fixed(dlg_w),
+        gap: 14.0,
+        pad: ui.Insets.xy(22.0, 20.0),
         style: v.style(ui.Style { bg: .Some(t.bg), radius: 16.0, border: .Some(t.line), border_w: 1.0, shadow_blur: 20.0, shadow_alpha: 0.25, shadow_dy: 6.0 }),
     })
     v.describe_dialog()
     v.on_click(Msg { key: "noop" })
 
     let hdr = v.open_row("hdr", ui.Box { justify: .Center })
-    txt(mut v, "t", "New bot", 16.5, ui.FACE_BOLD, t.ink)
+    ui_text(mut v, "t", "New bot", 16.5, ui.FACE_BOLD, t.ink)
     v.end(move hdr)
 
     let prev = v.open_row("prev", ui.Box { justify: .Center })
-    v.rect("av", ui.Box { w: .Fixed(68.0), h: .Fixed(68.0), style: fill(mut v, bot_color(m.new_bot_color), 34.0) })
+    v.rect("av", ui.Box { w: .Fixed(64.0), h: .Fixed(64.0), style: ui_fill(mut v, bot_color(m.new_bot_color), 32.0) })
     v.end(move prev)
 
     v.field(
         "new-bot-input",
         "Name your Bot",
         m.new_bot_name,
-        ui.FieldSpec { h: .Fixed(40.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 10.0) },
+        ui_field_spec(mut v, t),
         |move x: str| -> Msg { Msg { key: "new-bot-input", value: move x } },
     )
     v.on_key(.Enter, ui.Mods {}, Msg { key: "create-bot" })
 
-    // Space picker
     let sp_col = v.open_col("space", ui.Box { gap: 6.0 })
-    txt(mut v, "lbl", "Space", 12.5, ui.FACE_SEMIBOLD, t.muted)
+    ui_text(mut v, "lbl", "Space", 12.5, ui.FACE_SEMIBOLD, t.muted)
     let sp_row = v.open_row("opts", ui.Box { gap: 8.0 })
     for i in 0..m.spaces.len() {
         let sp = m.spaces[i]
@@ -489,22 +346,20 @@ priv fn draw_new_bot_dialog(mut v: ui.View<Msg>, m: Model, t: Theme) {
         let st = v.style(ui.Style {
             bg: .Some(if sel { t.active } else { t.raised }),
             hover_bg: .Some(t.active),
-            radius: 10.0,
-            pad: ui.Insets.xy(12.0, 8.0),
+            radius: CTRL_R,
             border: .Some(if sel { t.ink } else { t.line }),
             border_w: 1.0,
         })
-        let chip = v.open_row("sp:${sp.id}", ui.Box { w: .Fill, align: .Center, justify: .Center, style: st })
+        let chip = v.open_row("sp:${sp.id}", ui.Box { w: .Fill, h: .Fixed(CTRL_H), align: .Center, justify: .Center, style: st })
         v.on_click(Msg { key: "new-bot-space:${sp.id}" })
-        v.text_box("l", sp.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
+        v.text_box("l", sp.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.ink), text_align: .Some(.Center) }))
         v.end(move chip)
     }
     v.end(move sp_row)
     v.end(move sp_col)
 
-    // Color swatches
     let col_sec = v.open_col("color", ui.Box { gap: 6.0 })
-    txt(mut v, "lbl", "Color", 12.5, ui.FACE_SEMIBOLD, t.muted)
+    ui_text(mut v, "lbl", "Color", 12.5, ui.FACE_SEMIBOLD, t.muted)
     let swatches = v.open_row("swatches", ui.Box { gap: 10.0, align: .Center })
     for cname in ["red", "blue", "violet", "cyan", "orange", "green"] {
         let sel = m.new_bot_color == cname
@@ -516,92 +371,105 @@ priv fn draw_new_bot_dialog(mut v: ui.View<Msg>, m: Model, t: Theme) {
             style: v.style(ui.Style { radius: 18.0, border: if sel { .Some(t.ink) } else { .None }, border_w: if sel { 2.0 } else { 0.0 } }),
         })
         v.on_click(Msg { key: "new-bot-color:$cname" })
-        v.rect("dot", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: fill(mut v, bot_color(cname), 13.0) })
+        v.rect("dot", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: ui_fill(mut v, bot_color(cname), 13.0) })
         v.end(move wrap)
     }
     v.end(move swatches)
     v.end(move col_sec)
 
-    // Footer actions
     let foot = v.open_row("foot", ui.Box { gap: 10.0, justify: .End, pad: ui.Insets.xy(0.0, 4.0) })
-    pill_btn(mut v, t, "close-new-bot", "Cancel", false, 88.0)
-    pill_btn(mut v, t, "create-bot", "Create", true, 96.0)
+    ui_button(mut v, t, "close-new-bot", "Cancel", false, 88.0)
+    ui_button(mut v, t, "create-bot", "Create", true, 96.0)
     v.end(move foot)
 
     v.end(move dlg)
     v.end(move shade)
 }
 
-priv fn draw_chat(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let main = v.open_col("chat", ui.Box { w: .Fill, h: .Fill, style: fill(mut v, t.bg, 0.0) })
+priv fn draw_chat(mut v: ui.View<Msg>, m: Model, t: Theme, mobile: bool) {
+    let pane_w = if mobile { v.width() } else { std.num.max(320.0f32, v.width() - RAIL_W - SIDEBAR_W) }
+    let pad_x = if mobile { 12.0f32 } else { 22.0f32 }
+    let bot_bub_w = std.num.min(640.0f32, std.num.max(220.0f32, pane_w - pad_x * 2.0 - (if mobile { 8.0 } else { 40.0 })))
+    let user_bub_w = std.num.min(440.0f32, std.num.max(200.0f32, pane_w - pad_x * 2.0 - (if mobile { 48.0 } else { 80.0 })))
+    let user_chars_f = (user_bub_w - 32.0) / 7.8
+    let user_chars = if user_chars_f < 18.0 { 18u64 } else { user_chars_f.to_u64() }
+
+    let main = v.open_col("chat", ui.Box { w: .Fill, h: .Fill, style: ui_fill(mut v, t.bg, 0.0) })
 
     // Header
     let hdr = v.open_row("hdr", ui.Box {
+        h: .Fixed(54.0),
         align: .Center,
         gap: 10.0,
-        pad: ui.Insets.xy(20.0, 14.0),
+        pad: ui.Insets.xy(if mobile { 12.0 } else { 20.0 }, 0.0),
         style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0 }),
     })
-    txt(mut v, "title", m.active_bot_name, 16.0, ui.FACE_BOLD, t.ink)
-    txt(mut v, "sub", m.active_bot_title, 13.0, ui.FACE_REGULAR, t.muted)
+    if mobile {
+        ui_icon_btn(mut v, t, "mobile-bots", "Chats", "‹", 34.0)
+    }
+    ui_text(mut v, "title", m.active_bot_name, 16.0, ui.FACE_BOLD, t.ink)
+    if !mobile {
+        ui_text(mut v, "sub", m.active_bot_title, 13.0, ui.FACE_REGULAR, t.muted)
+    }
     v.end(move hdr)
 
     // Messages
-    let scroll = v.open_scroll("msgs", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) })
+    let scroll = v.open_scroll("msgs", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(pad_x, 16.0) })
     for i in 0..m.messages.len() {
         let msg = m.messages[i]
         let is_user = msg.role == "user"
         let r = v.open_row_ix(i, ui.Box { justify: if is_user { .End } else { .Start } })
         let bub = v.open_col("b", ui.Box {
-            w: .Fixed(if is_user { 440.0 } else { 660.0 }),
+            w: .Fixed(if is_user { user_bub_w } else { bot_bub_w }),
             gap: 5.0,
-            pad: ui.Insets.xy(16.0, 12.0),
-            style: fill(mut v, if is_user { t.user } else { t.raised }, 16.0),
+            pad: ui.Insets.xy(14.0, 11.0),
+            style: ui_fill(mut v, if is_user { t.user } else { t.raised }, 16.0),
         })
         if is_user {
-            draw_wrapped_text(mut v, "u", msg.text, 14.0, ui.FACE_REGULAR, t.ink, 46u64)
+            draw_wrapped_text(mut v, "u", msg.text, 14.0, ui.FACE_REGULAR, t.ink, user_chars)
         } else {
-            draw_md_body(mut v, t, msg.text)
+            draw_md_body(mut v, t, msg.text, bot_bub_w)
         }
         v.end(move bub)
         v.end(move r)
     }
     v.end(move scroll)
 
-    // Composer
+    // Composer — input and Send button share exact CTRL_H (38px) and CTRL_R (10px)
     let comp = v.open_row("composer", ui.Box {
         align: .Center,
-        gap: 10.0,
-        pad: ui.Insets.xy(18.0, 12.0),
+        gap: 8.0,
+        pad: ui.Insets.xy(if mobile { 12.0 } else { 18.0 }, 10.0),
         style: v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0 }),
     })
     v.field(
         "draft",
         "Message ${m.active_bot_name}",
         m.draft,
-        ui.FieldSpec { h: .Fixed(40.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 12.0) },
+        ui_field_spec(mut v, t),
         |move x: str| -> Msg { Msg { key: "draft", value: move x } },
     )
     v.on_key(.Enter, ui.Mods {}, Msg { key: "send" })
-    pill_btn(mut v, t, "send", "Send", true, 80.0)
+    ui_button(mut v, t, "send", "Send", true, if mobile { 68.0 } else { 80.0 })
     v.end(move comp)
     v.end(move main)
 }
 
-priv fn draw_lists(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let main = v.open_col("lists", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
-    txt(mut v, "h", "Lists", 20.0, ui.FACE_BOLD, t.ink)
+priv fn draw_lists(mut v: ui.View<Msg>, m: Model, t: Theme, mobile: bool) {
+    let pad_x = if mobile { 14.0f32 } else { 24.0f32 }
+    let main = v.open_col("lists", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(pad_x, 18.0), style: ui_fill(mut v, t.bg, 0.0) })
+    ui_text(mut v, "h", "Lists", 20.0, ui.FACE_BOLD, t.ink)
 
-    let add = v.open_row("add-task", ui.Box { gap: 10.0, align: .Center })
+    let add = v.open_row("add-task", ui.Box { gap: 8.0, align: .Center })
     v.field(
         "task-input",
         "Add a task",
         m.new_task,
-        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 14.0, ui.FACE_REGULAR, 10.0) },
+        ui_field_spec(mut v, t),
         |move x: str| -> Msg { Msg { key: "task-input", value: move x } },
     )
     v.on_key(.Enter, ui.Mods {}, Msg { key: "add-task" })
-    pill_btn(mut v, t, "add-task", "Add", true, 80.0)
+    ui_button(mut v, t, "add-task", "Add", true, 76.0)
     v.end(move add)
 
     let list = v.open_scroll("recs", ui.Box { h: .Fill, gap: 8.0 })
@@ -609,14 +477,14 @@ priv fn draw_lists(mut v: ui.View<Msg>, m: Model, t: Theme) {
         let r = m.records[i]
         let row = v.open_row_ix(i, ui.Box {
             align: .Center,
-            gap: 12.0,
+            gap: 10.0,
             pad: ui.Insets.xy(14.0, 12.0),
             style: v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.active), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
         })
         v.on_click(Msg { key: "cycle-rec:${r.id}", value: r.status.clone() })
         v.text_box("t", r.title, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(t.ink) }))
         let badge_c = if r.status == "done" { ui.Color.srgb(34, 197, 94, 1.0) } else if r.status == "doing" { ui.Color.srgb(249, 115, 22, 1.0) } else { t.muted }
-        let b = v.open_row("st", ui.Box { w: .Fixed(68.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 4.0), style: fill(mut v, badge_c.with_alpha(0.18), 8.0) })
+        let b = v.open_row("st", ui.Box { w: .Fixed(64.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: ui_fill(mut v, badge_c.with_alpha(0.18), 8.0) })
         v.text_box("l", r.status, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(badge_c), text_align: .Some(.Center) }))
         v.end(move b)
         v.end(move row)
@@ -625,27 +493,26 @@ priv fn draw_lists(mut v: ui.View<Msg>, m: Model, t: Theme) {
     v.end(move main)
 }
 
-priv fn draw_vault(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let main = v.open_col("vault", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
-    txt(mut v, "h", "Vault", 20.0, ui.FACE_BOLD, t.ink)
+priv fn draw_vault(mut v: ui.View<Msg>, m: Model, t: Theme, mobile: bool) {
+    let pad_x = if mobile { 14.0f32 } else { 24.0f32 }
+    let main = v.open_col("vault", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(pad_x, 18.0), style: ui_fill(mut v, t.bg, 0.0) })
+    ui_text(mut v, "h", "Vault", 20.0, ui.FACE_BOLD, t.ink)
 
-    let add = v.open_row("add-v", ui.Box { gap: 10.0, align: .Center })
-    v.field(
-        "v-name",
-        "Key name",
-        m.new_vault_name,
-        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 13.5, ui.FACE_MONO, 10.0) },
-        |move x: str| -> Msg { Msg { key: "v-name", value: move x } },
-    )
-    v.field(
-        "v-val",
-        "Secret value",
-        m.new_vault_val,
-        ui.FieldSpec { h: .Fixed(38.0), style: field_style(mut v, t, 13.5, ui.FACE_MONO, 10.0) },
-        |move x: str| -> Msg { Msg { key: "v-val", value: move x } },
-    )
-    pill_btn(mut v, t, "add-vault", "Save", true, 84.0)
-    v.end(move add)
+    if mobile {
+        let add = v.open_col("add-v", ui.Box { gap: 8.0 })
+        v.field("v-name", "Key name", m.new_vault_name, ui_field_spec(mut v, t, 13.5, ui.FACE_MONO), |move x: str| -> Msg { Msg { key: "v-name", value: move x } })
+        let row2 = v.open_row("add-v2", ui.Box { gap: 8.0, align: .Center })
+        v.field("v-val", "Secret value", m.new_vault_val, ui_field_spec(mut v, t, 13.5, ui.FACE_MONO), |move x: str| -> Msg { Msg { key: "v-val", value: move x } })
+        ui_button(mut v, t, "add-vault", "Save", true, 76.0)
+        v.end(move row2)
+        v.end(move add)
+    } else {
+        let add = v.open_row("add-v", ui.Box { gap: 8.0, align: .Center })
+        v.field("v-name", "Key name", m.new_vault_name, ui_field_spec(mut v, t, 13.5, ui.FACE_MONO), |move x: str| -> Msg { Msg { key: "v-name", value: move x } })
+        v.field("v-val", "Secret value", m.new_vault_val, ui_field_spec(mut v, t, 13.5, ui.FACE_MONO), |move x: str| -> Msg { Msg { key: "v-val", value: move x } })
+        ui_button(mut v, t, "add-vault", "Save", true, 84.0)
+        v.end(move add)
+    }
 
     let list = v.open_scroll("vlist", ui.Box { h: .Fill, gap: 8.0 })
     for i in 0..m.vault.len() {
@@ -653,45 +520,44 @@ priv fn draw_vault(mut v: ui.View<Msg>, m: Model, t: Theme) {
         let shown = m.revealed_vault == item.id
         let row = v.open_row_ix(i, ui.Box {
             align: .Center,
-            gap: 12.0,
+            gap: 10.0,
             pad: ui.Insets.xy(14.0, 12.0),
             style: v.style(ui.Style { bg: .Some(t.raised), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
         })
         let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
-        v.text_box("n", item.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MONO), color: .Some(t.ink) }))
+        v.text_box("n", item.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MONO), color: .Some(t.ink) }))
         if shown {
-            let vst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.red), bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), border_w: 0.0, pad: ui.Insets.zero() })
-            let tf = ui.TextField { read_only: true, value: item.value.clone() }
-            v.text_field("val", "code-line", tf, ui.FieldSpec { h: .Fixed(18.0), style: vst }, |move _c: ui.FieldChange| -> Msg { Msg { key: "noop" } })
+            ui_readonly_line(mut v, "val", "code-line", item.value.clone(), 12.5, ui.FACE_MONO, t.red, 18.0)
         } else {
-            v.text_box("val", "••••••••••••••••  (${item.origin})", .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.muted) }))
+            v.text_box("val", "••••••••  (${item.origin})", .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.muted) }))
         }
         v.end(move info)
-        pill_btn(mut v, t, "reveal:${item.id}", if shown { "Hide" } else { "Reveal" }, false, 84.0)
+        ui_button(mut v, t, "reveal:${item.id}", if shown { "Hide" } else { "Reveal" }, false, 78.0)
         v.end(move row)
     }
     v.end(move list)
     v.end(move main)
 }
 
-priv fn draw_routines(mut v: ui.View<Msg>, m: Model, t: Theme) {
-    let main = v.open_col("routines", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 20.0), style: fill(mut v, t.bg, 0.0) })
-    txt(mut v, "h", "Routines", 20.0, ui.FACE_BOLD, t.ink)
+priv fn draw_routines(mut v: ui.View<Msg>, m: Model, t: Theme, mobile: bool) {
+    let pad_x = if mobile { 14.0f32 } else { 24.0f32 }
+    let main = v.open_col("routines", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(pad_x, 18.0), style: ui_fill(mut v, t.bg, 0.0) })
+    ui_text(mut v, "h", "Routines", 20.0, ui.FACE_BOLD, t.ink)
     let list = v.open_scroll("rlist", ui.Box { h: .Fill, gap: 8.0 })
     for i in 0..m.routines.len() {
         let r = m.routines[i]
         let row = v.open_row_ix(i, ui.Box {
             align: .Center,
-            gap: 12.0,
+            gap: 10.0,
             pad: ui.Insets.xy(14.0, 12.0),
             style: v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.active), radius: 12.0, border: .Some(t.line), border_w: 1.0 }),
         })
         v.on_click(Msg { key: "toggle-rtn:${r.id}", value: if r.active { "1" } else { "0" } })
         let info = v.open_col("info", ui.Box { w: .Fill, gap: 2.0 })
-        v.text_box("n", r.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
+        v.text_box("n", r.name, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.ink) }))
         v.text_box("sc", r.schedule, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
         v.end(move info)
-        txt(mut v, "st", if r.active { "Active" } else { "Paused" }, 13.0, ui.FACE_SEMIBOLD, if r.active { ui.Color.srgb(34, 197, 94, 1.0) } else { t.muted })
+        ui_text(mut v, "st", if r.active { "Active" } else { "Paused" }, 13.0, ui.FACE_SEMIBOLD, if r.active { ui.Color.srgb(34, 197, 94, 1.0) } else { t.muted })
         v.end(move row)
     }
     v.end(move list)
@@ -704,20 +570,38 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
         draw_login(mut v, m, t)
         return
     }
-    let root = v.open_stack("window", ui.Box { h: .Fill, style: fill(mut v, t.bg, 0.0) })
-    let layout = v.open_row("root", ui.Box { h: .Fill })
-    draw_rail(mut v, m, t)
-    draw_sidebar(mut v, m, t)
-    if m.tab == "lists" {
-        draw_lists(mut v, m, t)
-    } else if m.tab == "vault" {
-        draw_vault(mut v, m, t)
-    } else if m.tab == "routines" {
-        draw_routines(mut v, m, t)
+    let mobile = v.width() < MOBILE_BP
+    let root = v.open_stack("window", ui.Box { h: .Fill, style: ui_fill(mut v, t.bg, 0.0) })
+    if mobile {
+        let col = v.open_col("mobile-root", ui.Box { h: .Fill })
+        if m.tab == "lists" {
+            draw_lists(mut v, m, t, true)
+        } else if m.tab == "vault" {
+            draw_vault(mut v, m, t, true)
+        } else if m.tab == "routines" {
+            draw_routines(mut v, m, t, true)
+        } else if m.mobile_show_bots {
+            draw_bots_list(mut v, m, t, true)
+        } else {
+            draw_chat(mut v, m, t, true)
+        }
+        draw_mobile_bar(mut v, m, t)
+        v.end(move col)
     } else {
-        draw_chat(mut v, m, t)
+        let layout = v.open_row("root", ui.Box { h: .Fill })
+        draw_rail(mut v, m, t)
+        draw_bots_list(mut v, m, t, false)
+        if m.tab == "lists" {
+            draw_lists(mut v, m, t, false)
+        } else if m.tab == "vault" {
+            draw_vault(mut v, m, t, false)
+        } else if m.tab == "routines" {
+            draw_routines(mut v, m, t, false)
+        } else {
+            draw_chat(mut v, m, t, false)
+        }
+        v.end(move layout)
     }
-    v.end(move layout)
     if m.creating {
         draw_new_bot_dialog(mut v, m, t)
     }
@@ -735,6 +619,10 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     }
     if k == "theme" {
         m.dark = !m.dark
+        return move cmds
+    }
+    if k == "mobile-bots" {
+        m.mobile_show_bots = true
         return move cmds
     }
     if k == "open-new-bot" {
@@ -777,12 +665,19 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         return move cmds
     }
     if k.starts_with("tab:") {
-        m.tab = std.text.strip_prefix(k, "tab:") ?? "chat"
+        let next = std.text.strip_prefix(k, "tab:") ?? "chat"
+        if next == "chat" && m.tab == "chat" {
+            m.mobile_show_bots = !m.mobile_show_bots
+        } else {
+            m.mobile_show_bots = false
+        }
+        m.tab = next
         return move cmds
     }
     if k.starts_with("bot:") {
         m.active_bot = std.text.strip_prefix(k, "bot:") ?? "scout"
         m.tab = "chat"
+        m.mobile_show_bots = false
         refresh_all(mut m)
         return move cmds
     }
@@ -803,6 +698,7 @@ pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         if !name.is_empty() {
             m.new_bot_name = ""
             m.creating = false
+            m.mobile_show_bots = false
             m.bot_seq += 1
             if std.hot.try_box_take<bsqlite.Database>(m.db_handle) is .Some(db) {
                 let bid = db_create_bot(mut db, m.new_bot_space, name, m.new_bot_color, m.bot_seq)

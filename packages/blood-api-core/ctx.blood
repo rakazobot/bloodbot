@@ -1,0 +1,132 @@
+namespace bloodapi_core
+
+pub struct AuthCtx {
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+    pub space_id: str,
+    pub token: str,
+}
+
+pub struct AppConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 3100u16,
+    pub mode: str = "local",
+    pub db_kind: str = "sqlite",
+    pub db_path: str = "bloodbot.db",
+    pub demo: bool = false,
+    pub open_registration: bool = true,
+    pub phone_pairing: bool = false,
+    pub llm_api_key: str = "",
+    pub llm_base_url: str = "",
+    pub llm_model: str = "",
+}
+
+pub struct ApiReq {
+    pub query: str = "",
+    pub body: str = "",
+    pub bearer: str = "",
+    pub space_id: str = "",
+    pub content_type: str = "",
+}
+
+pub struct ApiRes {
+    pub status: u16 = 200u16,
+    pub body: str = "",
+    pub content_type: str = "application/json; charset=utf-8",
+    pub auth_token: str = "",
+    pub raw_bytes: Vec<u8> = [],
+}
+
+pub fn ApiReq.bearer(r: ApiReq) -> Option<str> {
+    if r.bearer.is_empty() { .None } else { .Some(r.bearer.clone()) }
+}
+
+pub fn ApiRes.with_auth_token(move r: ApiRes, tok: str) -> ApiRes {
+    r.auth_token = tok.clone()
+    move r
+}
+
+pub shareable service ConfigSvc {
+    fn get() -> AppConfig;
+}
+
+pub layer StaticConfig(cfg: AppConfig): ConfigSvc {
+    fn get() -> AppConfig { cfg.clone() }
+}
+
+pub shareable service EventBus {
+    fn publish(topic: str, payload: str);
+}
+
+pub layer NoopEventBus: EventBus {
+    fn publish(_topic: str, _payload: str) {}
+}
+
+pub service LlmSvc {
+    fn reply(user_id: str, bot_name: str, bot_prompt: str, user_text: str) -> str;
+}
+
+pub layer DemoLlmSvc: LlmSvc {
+    fn reply(_user_id: str, bot_name: str, _bot_prompt: str, user_text: str) -> str {
+        let lower = user_text.lower()
+        if lower.contains("code") || lower.contains("blood") || lower.contains("example") {
+            "Here is a snippet from **$bot_name**:\n\n```blood\npub fn greet(name: str) -> str {\n    \"Hello, $$name!\"\n}\n```\n\n- Running on the shared pure-Blood SQLite backend"
+        } else if lower.contains("table") || lower.contains("status") {
+            "Status from **$bot_name**:\n\n| Layer | Engine | Status |\n| --- | --- | --- |\n| UI | `blood-bot` | Active |\n| Backend | `bloodapi_core` (`sql.sqlite`) | Active |"
+        } else {
+            "**$bot_name** received: *\"$user_text\"*.\n\nConnect an API key or sign in with ChatGPT/Claude for live model replies."
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct SessionUserRow {
+    pub user_id: str,
+    pub email: str,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct SpaceIdRow {
+    pub id: str,
+}
+
+pub fn resolve_auth(req: ApiReq) -> Option<AuthCtx> needs { sql.Db } {
+    let token = req.bearer.clone()
+    if token.is_empty() { return .None }
+    let row = sql"SELECT u.id AS user_id, u.email AS email, u.name AS name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = $token LIMIT 1".query_opt<SessionUserRow>() ?? .None
+    let .Some(u) = row else { return .None }
+    let space_id = req.space_id.clone()
+    if space_id.is_empty() {
+        let sp = sql"SELECT s.id AS id FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ${u.user_id} ORDER BY s.created_at ASC LIMIT 1".query_opt<SpaceIdRow>() ?? .None
+        if sp is .Some(s) {
+            space_id = s.id
+        }
+    }
+    .Some(AuthCtx {
+        user_id: u.user_id,
+        email: u.email,
+        name: u.name,
+        space_id,
+        token,
+    })
+}
+
+pub fn publish_user_notice(user_id: str, notice_type: str) needs { EventBus } {
+    let topic = "user:$user_id"
+    let payload = "{\"json\":{\"type\":${j_quote(notice_type)}}}"
+    EventBus.publish(topic, payload)
+}
+
+pub fn publish_thread_event(thread_id: str, event_json: str) needs { EventBus } {
+    let topic = "thread:$thread_id"
+    let payload = "{\"json\":$event_json}"
+    EventBus.publish(topic, payload)
+}
+
+pub fn publish_page_tick(page_id: str) needs { EventBus } {
+    let topic = "page:$page_id"
+    let payload = "{\"json\":{\"type\":\"tick\"}}"
+    EventBus.publish(topic, payload)
+}

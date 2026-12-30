@@ -1,0 +1,37 @@
+namespace bloodbot_core
+
+test "product review expires with a changed listing and never opens without confirmation" {
+    let s=State {signed:true,bot:"planner"}
+    s.rows.push(std.json.Value.parse(r#"{"id":"a","role":"bot","blocks":[{"kind":"products","items":[{"title":"Tent","images":[]}]}]}"#)?)
+    products_update(mut s)
+    let serial=s.products.serial
+    s.products.pending=0
+    s.products.cards=std.json.Value.parse(r#"{"0:0":[{"title":"Tent","href":"https://shop.example/tent","order":"http://unsafe.example/"}]}"#)?
+    assert !product_action(mut s,"product:open")
+    assert !product_action(mut s,"product:$serial:0:0:0:order")
+    assert product_action(mut s,"product:$serial:0:0:0:href")
+    assert !s.external.confirmed
+    assert product_action(mut s,"product:cancel")
+    assert !product_action(mut s,"product:open")
+    assert product_action(mut s,"product:$serial:0:0:0:href")
+    s.rows.clear()
+    products_update(mut s)
+    assert !product_action(mut s,"product:open")
+    assert !s.external.confirmed
+}
+
+test "shopping requests are editable and cannot replace a draft or send from peer history" {
+    let s=State {signed:true,bot:"planner",draft:"Keep"}
+    s.products.serial=5
+    s.products.cards=std.json.Value.parse(r#"{"0:0":[{"draft":"Review the listing"}]}"#)?
+    assert !product_action(mut s,"product:5:0:0:0:draft")
+    assert s.draft=="Keep"
+    s.draft=""
+    s.peer.id="scout"
+    s.products.peer="scout"
+    assert !product_action(mut s,"product:5:0:0:0:draft")
+    s.peer.id=""
+    s.products.peer=""
+    assert product_action(mut s,"product:5:0:0:0:draft")
+    assert s.draft=="Review the listing" && s.out.is_empty()
+}

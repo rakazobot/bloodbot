@@ -1,0 +1,160 @@
+namespace bloodbot_core
+
+pub struct ComputerControls {
+    pub computer_id: str = "", pub can_awake: bool = false, pub awake_until: str = "", pub disk_full: u64 = 0
+    pub confirm: str = "", pub pending: str = "", pub status: str = ""
+}
+
+pub fn computer_status_apply(mut s: State, data: std.json.Value) {
+    s.work.controls.computer_id = field(data, "computerId")
+    s.work.controls.can_awake = (try data.get("awakeUntil")) is .Ok(_)
+    s.work.controls.awake_until = field(data, "awakeUntil")
+    s.work.controls.disk_full = get(data, "diskFullPercent").as_u64() ?? 0
+}
+
+pub fn computer_controls_action(mut s: State, key: str, data: std.json.Value) -> bool {
+    let c = s.work.controls.clone()
+    if key.starts_with("comp-op:") {
+        if key != c.pending { return false }
+        s.work.controls.pending = ""
+        s.work.controls.confirm = ""
+        s.work.loading = false
+        if key.starts_with("comp-op:disk:") {
+            s.work.controls.disk_full = 0
+            return true
+        }
+        if !field(data, "state").is_empty() {
+            s.work.state = field(data, "state")
+            computer_status_apply(mut s, data)
+        }
+        s.work.controls.status = if key.starts_with("comp-op:awake:") {
+            "Kept awake for 4 hours."
+        } else if key.starts_with("comp-op:restart:") {
+            "Restarting computer…"
+        } else if key.starts_with("comp-op:erase:") {
+            "Computer erased and starting fresh."
+        } else if key.starts_with("comp-op:recover:") {
+            "Recovery started."
+        } else if key.starts_with("comp-op:reset:") {
+            "Computer reset."
+        } else { "" }
+        rpc(mut s, "machine", RPC_COMPUTER_STATUS, target(s))
+        return true
+    }
+    if s.work.panel != "computer" || !c.pending.is_empty() { return false }
+    if key == "comp-cancel" {
+        s.work.controls.confirm = ""
+        return true
+    }
+    if key == "comp-dismiss-disk" && c.disk_full > 0 {
+        s.serial += 1
+        let req = "comp-op:disk:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.error = ""
+        rpc(mut s, req, RPC_COMPUTER_DISMISS_DISK_WARNING, target(s))
+        return true
+    }
+    if key == "comp-awake" && s.work.state == "running" && !c.computer_id.is_empty() && c.can_awake {
+        s.serial += 1
+        let req = "comp-op:awake:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.error = ""
+        rpc(mut s, req, RPC_COMPUTER_KEEP_AWAKE, "${target(s)},\"computerId\":${quote(c.computer_id)},\"hours\":4")
+        return true
+    }
+    if key == "comp-restart" && !c.computer_id.is_empty() {
+        if c.confirm != key { s.work.controls.confirm = key.clone(); return true }
+        s.serial += 1
+        let req = "comp-op:restart:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.work.controls.confirm = ""
+        s.work.loading = true
+        s.error = ""
+        rpc(mut s, req, RPC_COMPUTER_RESTART, "${target(s)},\"expectedComputerId\":${quote(c.computer_id)}")
+        return true
+    }
+    if key == "comp-erase" && !c.computer_id.is_empty() {
+        if c.confirm != key { s.work.controls.confirm = key.clone(); return true }
+        s.serial += 1
+        let req = "comp-op:erase:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.work.controls.confirm = ""
+        s.work.loading = true
+        s.error = ""
+        rpc(mut s, req, RPC_COMPUTER_ERASE, "${target(s)},\"expectedComputerId\":${quote(c.computer_id)}")
+        return true
+    }
+    if key == "comp-recover" {
+        s.serial += 1
+        let req = "comp-op:recover:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.work.loading = true
+        s.error = ""
+        let args = if c.computer_id.is_empty() { target(s) } else { "${target(s)},\"expectedComputerId\":${quote(c.computer_id)}" }
+        rpc(mut s, req, RPC_COMPUTER_RECOVER, args)
+        return true
+    }
+    if key == "comp-reset" {
+        if c.confirm != key { s.work.controls.confirm = key.clone(); return true }
+        s.serial += 1
+        let req = "comp-op:reset:${s.serial}"
+        s.work.controls.pending = req.clone()
+        s.work.controls.confirm = ""
+        s.work.loading = true
+        s.error = ""
+        let args = if c.computer_id.is_empty() { target(s) } else { "${target(s)},\"expectedComputerId\":${quote(c.computer_id)}" }
+        rpc(mut s, req, RPC_COMPUTER_RESET, args)
+        return true
+    }
+    false
+}
+
+pub fn computer_controls_failed(mut s: State, key: str) -> bool {
+    if key != s.work.controls.pending { return false }
+    s.work.controls.pending = ""
+    s.work.loading = false
+    s.error = "Couldn’t complete computer action. Try again."
+    true
+}
+
+pub fn computer_controls_view(mut v: ui.View<Msg>, w: Workspace, t: Theme) {
+    let c = w.controls
+    if c.disk_full > 0 {
+        let banner = v.open_row("disk-warn", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, t.raised, 10.0) })
+        text(mut v, "msg", "Disk is ${c.disk_full}% full.", 13.0, 1, t.ink)
+        v.space()
+        dialog_button(mut v, t, "comp-dismiss-disk", "Dismiss", c.pending.is_empty())
+        v.end(move banner)
+    }
+    if !c.status.is_empty() {
+        text(mut v, "comp-status", c.status, 13.0, 0, t.muted)
+    }
+    if !c.confirm.is_empty() {
+        let prompt = if c.confirm == "comp-erase" {
+            "Erase all files and sign-ins on this computer and start fresh?"
+        } else if c.confirm == "comp-reset" {
+            "Reset this computer?"
+        } else {
+            "Force-restart this computer without saving?"
+        }
+        let bar = v.open_row("comp-confirm", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, t.raised, 10.0) })
+        text(mut v, "prompt", prompt, 13.0, 0, t.ink)
+        v.space()
+        dialog_button(mut v, t, "comp-cancel", "Cancel", true)
+        dialog_button(mut v, t, c.confirm, "Confirm", true)
+        v.end(move bar)
+        return
+    }
+    let bar = v.open_row("comp-actions", ui.Box { align: .Center, gap: 8.0 })
+    if w.state == "running" && !c.computer_id.is_empty() {
+        if c.can_awake {
+            dialog_button(mut v, t, "comp-awake", if c.awake_until.is_empty() { "Keep awake 4h" } else { "Extend awake 4h" }, c.pending.is_empty())
+        }
+        dialog_button(mut v, t, "comp-restart", "Restart", c.pending.is_empty())
+        dialog_button(mut v, t, "comp-erase", "Erase", c.pending.is_empty())
+    } else if w.state == "error" || w.state == "stopped" || w.state == "suspended" {
+        dialog_button(mut v, t, "comp-recover", "Recover", c.pending.is_empty())
+        dialog_button(mut v, t, "comp-reset", "Reset", c.pending.is_empty())
+    }
+    v.end(move bar)
+}

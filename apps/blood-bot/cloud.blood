@@ -7,24 +7,24 @@ priv struct CloudCall {
     child:std.sys.IoChild, flight:Flight
     head:Vec<u8>=[], candidate:str=""
 }
-priv fn cloud_open(r:Request, token:str,origin:str) -> Option<CloudCall> needs {std.sys.Process} {
+priv fn cloud_open(r:bloodbot_core.Request, token:str,origin:str) -> Option<CloudCall> needs {std.sys.Process} {
     for value in [token.clone(),r.space.clone()] {
         if value.contains("\r") || value.contains("\n") || value.contains("\0") {return .None}
     }
-    if origin.is_empty() || server_origin(origin)!=origin {return .None}
+    if origin.is_empty() || bloodbot_core.server_origin(origin)!=origin {return .None}
     let protocol=if origin.starts_with("https://") {"=https"} else {"=http"}
     let cmd=std.sys.command("/usr/bin/curl")
     cmd.env=.Some([])
-    for arg in ["-q","--silent","--proto",protocol,"--globoff","--http1.1","--no-buffer","--include","--connect-timeout","10","--max-time",if streaming_path(r.path) {"0"} else {"90"},"-H","Origin: rakazo://","-H",if r.point.is_empty() {"Content-Type: application/json"} else {"Content-Type: application/octet-stream"},"-H","Expect:","--config","-"] {std.sys.arg(mut cmd,arg)}
+    for arg in ["-q","--silent","--proto",protocol,"--globoff","--http1.1","--no-buffer","--include","--connect-timeout","10","--max-time",if bloodbot_core.streaming_path(r.path) {"0"} else {"90"},"-H","Origin: rakazo://","-H",if r.point.is_empty() {"Content-Type: application/json"} else {"Content-Type: application/octet-stream"},"-H","Expect:","--config","-"] {std.sys.arg(mut cmd,arg)}
     // An email verification URL contains a one-time token. Keep it on stdin.
-    let config="url = ${quote("$origin${r.path}")}\n"
-    if !token.is_empty() {config.push("header = ${quote("Authorization: Bearer $token")}\n")}
-    if !r.space.is_empty() {config.push("header = ${quote("x-rakazo-space-id: ${r.space}")}\n")}
-    if streaming_path(r.path) {config.push("header = \"Accept: text/event-stream\"\n")}
+    let config="url = ${bloodbot_core.quote("$origin${r.path}")}\n"
+    if !token.is_empty() {config.push("header = ${bloodbot_core.quote("Authorization: Bearer $token")}\n")}
+    if !r.space.is_empty() {config.push("header = ${bloodbot_core.quote("x-rakazo-space-id: ${r.space}")}\n")}
+    if bloodbot_core.streaming_path(r.path) {config.push("header = \"Accept: text/event-stream\"\n")}
     if r.path=="/api/auth/sign-up/email" {config.push("header = \"x-rakazo-signup-surface: desktop\"\n")}
     if !r.point.is_empty() {
-        config.push("header = \"x-rakazo-file-name: screen-region.png\"\ndata-binary = ${quote("@${r.point}")}\n")
-    } else if !auth_get(r.path) {config.push("data-raw = ${quote(r.body)}\n")}
+        config.push("header = \"x-rakazo-file-name: screen-region.png\"\ndata-binary = ${bloodbot_core.quote("@${r.point}")}\n")
+    } else if !bloodbot_core.auth_get(r.path) {config.push("data-raw = ${bloodbot_core.quote(r.body)}\n")}
     let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? {return .None}
     let bytes=std.bytes.of_str(config)
     if (try child.write_all(bytes.view_of())) is .Err(_) {child.abort();return .None}
@@ -32,7 +32,7 @@ priv fn cloud_open(r:Request, token:str,origin:str) -> Option<CloudCall> needs {
     .Some(CloudCall {child:move child,flight:Flight {key:r.key.clone(),ticket:http.ReactorTicket {slot:0,gen:0}}})
 }
 
-priv fn cloud_read(mut call:CloudCall,mut events:Vec<Event>) -> str {
+priv fn cloud_read(mut call:CloudCall,mut events:Vec<bloodbot_core.Event>) -> str {
     let buf=std.bytes.Bytes.with_capacity(4096)
     for pass in 0..64u64 {
         buf.clear()
@@ -75,11 +75,11 @@ priv fn cloud_read(mut call:CloudCall,mut events:Vec<Event>) -> str {
     "pending"
 }
 
-priv fn cloud_pump(mut calls:Vec<CloudCall>,mut token:str,mut s:State) needs {std.sys.Process} {
+priv fn cloud_pump(mut calls:Vec<CloudCall>,mut token:str,mut s:bloodbot_core.State) needs {std.sys.Process} {
     let old=std.mem.replace(mut calls,Vec.new_linear<CloudCall>())
     for c in move old {
         let key=c.flight.key.clone()
-        let stale=stale_request(s,key)
+        let stale=bloodbot_core.stale_request(s,key)
         for r in s.out {if r.key==key {stale=true}}
         if stale {c.child.abort();continue}
         let state=cloud_read(mut c,mut s.pending)
@@ -94,16 +94,16 @@ priv fn cloud_pump(mut calls:Vec<CloudCall>,mut token:str,mut s:State) needs {st
             token=c.candidate.clone()
             if token.is_empty() {status=202}
         }
-        if streaming_key(key) {if status==200 {status=0}}
-        s.pending.push(Event {action:key.clone(),status,value:response_value(c.flight)})
+        if bloodbot_core.streaming_key(key) {if status==200 {status=0}}
+        s.pending.push(bloodbot_core.Event {action:key.clone(),status,value:response_value(c.flight)})
     }
-    let batch=take_batch(mut s)
+    let batch=bloodbot_core.take_batch(mut s)
     for r in batch {
         let call=cloud_open(r,if s.signed || r.key=="bye" {token.clone()} else {""},s.origin)
         if r.key=="bye" {token=""}
         match move call {
             .Some(c)=>calls.push_linear(move c)
-            .None=>s.pending.push(Event {action:r.key.clone(),status:0,value:""})
+            .None=>s.pending.push(bloodbot_core.Event {action:r.key.clone(),status:0,value:""})
         }
     }
 }

@@ -1,0 +1,121 @@
+namespace bloodbot_core
+
+pub struct ReplyPage { pub confirm:str="", pub pending:str="", pub page:str="" }
+
+// Mirrors replyPageBlocks. The server chooses the copied content from the message id.
+pub fn reply_page_kind(row:std.json.Value)->str {
+    let id=field(row,"id")
+    if field(row,"role")!="bot" || id.is_empty() || id.starts_with("progress:") || id.starts_with("subagent:") {return ""}
+    let blocks=get(row,"blocks")
+    let kind=""
+    for i in 0..blocks.len() {
+        let block=blocks.at(i) ?? .Null
+        let k=field(block,"kind")
+        if k=="delivery" || k=="channel_message" || peer_receipt(block) {return ""}
+        if k=="chart" {kind="chart"}
+        if k=="text" && kind.is_empty() && !field(block,"text").trim().is_empty() {kind="text"}
+    }
+    kind
+}
+
+pub fn reply_page_prompt(mut v:ui.View<Msg>,t:Theme,row:std.json.Value) {
+    inspector_heading(mut v,t,"Create a private page?")
+    let warning=if reply_page_kind(row)=="chart" {"Only this reply’s text and charts will be copied. Anyone you share the page with can inspect all chart data, including hidden columns."} else {"Only this reply’s text will be copied. Files and other messages stay in the chat."}
+    inspector_text(mut v,t,"copy-scope",warning)
+    let actions=v.open_row("page-actions",ui.Box {gap:8.0})
+    button(mut v,t,"reply-page-cancel","Cancel",false)
+    button(mut v,t,"reply-page-confirm","Create page",true)
+    v.end(move actions)
+}
+
+pub fn reply_page_action(mut s:State,key:str)->bool {
+    if key=="reply-page-cancel" {s.reply_page.confirm="";return true}
+    if s.previewing || !s.reply_page.pending.is_empty() || s.inspector.saving {return false}
+    for row in s.rows {
+        if field(row,"id")!=s.selected {continue}
+        let kind=reply_page_kind(row)
+        if kind.is_empty() {return false}
+        if key=="reply-page-start" {
+            s.reply_page.confirm=s.selected.clone()
+            return true
+        }
+        if key!="reply-page-confirm" || s.reply_page.confirm!=s.selected {return false}
+        s.serial+=1
+        let token="reply-page-result:create:${s.serial}"
+        s.reply_page=ReplyPage {pending:token.clone()}
+        rpc(mut s,token,"threads/createReplyPage","${thread_target(s)},\"messageId\":${quote(s.selected)}")
+        s.selected=""
+        s.error=""
+        return true
+    }
+    false
+}
+
+pub fn reply_page_result(mut s:State,key:str,status:u64,data:std.json.Value)->bool {
+    if s.reply_page.pending!=key {return false}
+    let page=s.reply_page.page.clone()
+    s.reply_page=ReplyPage {}
+    if page.is_empty() {
+        let id=field(data,"pageId")
+        if status!=200 || id.is_empty() {s.error="Could not create the page. Check Pages before trying again.";return true}
+        s.serial+=1
+        let token="reply-page-result:read:${s.serial}"
+        s.reply_page=ReplyPage {pending:token.clone(),page:id.clone()}
+        rpc(mut s,token,"pages/get","\"pageId\":${quote(id)}")
+        return true
+    }
+    if status!=200 || field(data,"id")!=page || field(data,"title").is_empty() {
+        s.error="Page created. Open Pages to review it."
+        return true
+    }
+    if s.inspector.open {inspector_load_pages(mut s)}
+    if s.inspector.saving || s.inspector.editing || s.inspector.routine || !s.inspector.detail.title.is_empty() {
+        s.error="Page created. Open Pages to review it."
+        return true
+    }
+    if !s.inspector.open {let _=inspector_action(mut s,"inspector",.Null)}
+    s.inspector.detail=PanelDetail {title:"Page",name:field(data,"title"),item:data.clone()}
+    true
+}
+
+test "a group reply creates one private page after confirmation and opens the matching review" {
+    let s=State {signed:true,bot:"group",selected:"m",generation:9}
+    s.members=std.json.Value.parse(r#"[{}]"#)?
+    s.rows.push(std.json.Value.parse(r#"{"role":"bot","id":"m","blocks":[{"kind":"text","text":"Report"},{"kind":"chart"}]}"#)?)
+    assert reply_page_kind(s.rows[0])=="chart"
+    assert !message_action(mut s,"reply-page-confirm",.Null)
+    assert message_action(mut s,"reply-page-start",.Null)
+    assert message_action(mut s,"reply-page-cancel",.Null)
+    assert !message_action(mut s,"reply-page-confirm",.Null)
+    assert s.out.len()==0
+    assert message_action(mut s,"reply-page-start",.Null)
+    assert message_action(mut s,"reply-page-confirm",.Null)
+    assert !message_action(mut s,"reply-page-confirm",.Null)
+    assert s.out.len()==1 && s.out[0].path=="/rpc/threads/createReplyPage"
+    assert s.out[0].body==r#"{"json":{"groupId":"group","messageId":"m"}}"#
+    let create=s.out[0].key.clone()
+    assert update(mut s,Event {action:create.clone(),status:200,value:r#"{"json":{"pageId":"p"}}"#})
+    assert !update(mut s,Event {action:move create,status:200,value:r#"{"json":{"pageId":"duplicate"}}"#})
+    assert s.out.len()==2 && s.out[1].path=="/rpc/pages/get"
+    let read=s.out[1].key.clone()
+    assert update(mut s,Event {action:move read,status:200,value:r#"{"json":{"id":"p","title":"Report","visibility":"private"}}"#})
+    assert s.inspector.open && s.inspector.detail.name=="Report"
+    for request in s.out {assert request.path!="/rpc/pages/setVisibility"}
+}
+
+test "a peer receipt, delivery or provisional reply cannot be copied into a page" {
+    assert reply_page_kind(std.json.Value.parse(r#"{"id":"m","role":"bot","blocks":[{"kind":"text","text":"Sent"},{"kind":"bot_message_sent"}]}"#)?)==""
+    assert reply_page_kind(std.json.Value.parse(r#"{"id":"m","role":"bot","blocks":[{"kind":"delivery"},{"kind":"text","text":"Sent"}]}"#)?)==""
+    assert reply_page_kind(std.json.Value.parse(r#"{"id":"progress:1","role":"bot","blocks":[{"kind":"text","text":"Working"}]}"#)?)==""
+}
+
+test "a delayed page response never replaces a different inspector draft" {
+    let s=State {signed:true,bot:"writer",generation:3}
+    s.inspector.open=true
+    s.inspector.detail=PanelDetail {title:"Page",name:"Unfinished edit"}
+    s.reply_page=ReplyPage {pending:"reply-page-result:read:2",page:"p"}
+    let data=r#"{"json":{"id":"p","title":"New page","visibility":"private"}}"#
+    assert !update(mut s,Event {action:"2/reply-page-result:read:2",status:200,value:data.clone()})
+    assert update(mut s,Event {action:"3/reply-page-result:read:2",status:200,value:move data})
+    assert s.inspector.detail.name=="Unfinished edit" && s.reply_page.pending.is_empty()
+}

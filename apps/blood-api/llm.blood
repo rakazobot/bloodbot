@@ -49,7 +49,7 @@ priv fn try_remote_completion(
     } else {
         "You are $bot_name. ${instructions.trim()}"
     }
-    let body = "{\"model\":${j_quote(model)},\"messages\":[{\"role\":\"system\",\"content\":${j_quote(sys_prompt)}},{\"role\":\"user\",\"content\":${j_quote(user_text)}}]}"
+    let body = "{\"model\":${bloodapi_core.j_quote(model)},\"messages\":[{\"role\":\"system\",\"content\":${bloodapi_core.j_quote(sys_prompt)}},{\"role\":\"user\",\"content\":${bloodapi_core.j_quote(user_text)}}]}"
     let req0 = http.ClientRequest.post(endpoint).with_json_body(body)
     let req_res = try req0.with_bearer(api_key)
     let .Ok(req) = req_res else { return .None }
@@ -59,13 +59,13 @@ priv fn try_remote_completion(
         return .None
     }
     let root = std.json.Value.parse_bytes(resp.body.view_of()) ?? .Null
-    let choices = j_get(root, "choices")
+    let choices = bloodapi_core.j_get(root, "choices")
     if !choices.is_array() || choices.len() == 0 {
         return .None
     }
     let first = choices.at(0) ?? .Null
-    let msg = j_get(first, "message")
-    let content = j_str(msg, "content").trim()
+    let msg = bloodapi_core.j_get(first, "message")
+    let content = bloodapi_core.j_str(msg, "content").trim()
     if content.is_empty() {
         return .None
     }
@@ -84,7 +84,7 @@ priv fn local_generate_reply(
     }
 
     let q = trimmed.lower()
-    let ts = now_iso()
+    let ts = bloodapi_core.now_iso()
 
     if q == "hi" || q == "hello" || q == "hey" || q == "yo" || q == "hola" {
         if !instructions.trim().is_empty() {
@@ -122,7 +122,7 @@ pub fn generate_reply(
     bot_name: str,
     instructions: str,
     user_text: str,
-) -> str needs { sql.Db, ConfigSvc, http.Client, std.sys.Clock } {
+) -> str needs { sql.Db, bloodapi_core.ConfigSvc, http.Client, std.sys.Clock } {
     let cred = sql"SELECT provider, model_id, base_url, api_key FROM model_credentials WHERE user_id = $user_id AND api_key != '' ORDER BY is_default DESC, created_at DESC LIMIT 1".query_opt<LlmCredRow>() ?? .None
     if cred is .Some(c) {
         let key = c.api_key.trim()
@@ -141,7 +141,7 @@ pub fn generate_reply(
         }
     }
 
-    let cfg = ConfigSvc.get()
+    let cfg = bloodapi_core.ConfigSvc.get()
     let cfg_key = cfg.llm_api_key.trim()
     if !cfg_key.is_empty() {
         let base = cfg.llm_base_url.trim()

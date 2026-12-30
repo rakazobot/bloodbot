@@ -1,7 +1,7 @@
 namespace bloodapi
 
-priv fn parse_config() -> AppConfig needs { std.sys.Env } {
-    let cfg = AppConfig {}
+priv fn parse_config() -> bloodapi_core.AppConfig needs { std.sys.Env } {
+    let cfg = bloodapi_core.AppConfig {}
 
     if std.sys.Env.var_non_empty("API_HOST") is .Some(h) { cfg.host = h }
     if std.sys.Env.var_non_empty("PORT") is .Some(p) {
@@ -102,17 +102,17 @@ priv fn bind_listener(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } f
     std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
 }
 
-priv fn run_server(cfg: AppConfig) needs { sql.Db, std.sys.Host, http.Client } fails { sql.Error, std.sys.IoError, http.RouteConflict } {
-    init_schema()?
+priv fn run_server(cfg: bloodapi_core.AppConfig) needs { sql.Db, std.sys.Host, http.Client } fails { sql.Error, std.sys.IoError, http.RouteConflict } {
+    bloodapi_core.init_schema()?
     if cfg.demo {
-        seed_demo_data()?
+        bloodapi_core.seed_demo_data()?
     }
     let listener = bind_listener(cfg.host, cfg.port)?
     defer std.sys.Net.close_quiet(move listener)
     let mode_label = if cfg.demo { "${cfg.mode} (demo seeded)" } else { cfg.mode.clone() }
     std.sys.Stdio.eprintln("blood-api listening on http://${cfg.host}:${cfg.port} [mode=$mode_label, db=${cfg.db_kind}:${cfg.db_path}]")
     provide {
-        StaticConfig(cfg),
+        bloodapi_core.StaticConfig(cfg),
         http.SseHub.Memory(http.SseHubConfig {}),
         http.WorkerLane.None,
         http.PipeLane.None,

@@ -15,7 +15,7 @@ priv fn call_rpc(srv: http.TestServer, token: str, space: str, path: str, json_a
 priv fn unwrap_rpc(res: http.TestRes) -> std.json.Value {
     let txt = res.body_text() ?? ""
     let root = std.json.Value.parse(txt) ?? .Null
-    j_get(root, "json")
+    bloodapi_core.j_get(root, "json")
 }
 
 test "health, auth lifecycle, demo seed, spaces, bots, and chat send/reply work end-to-end" {
@@ -23,13 +23,13 @@ test "health, auth lifecycle, demo seed, spaces, bots, and chat send/reply work 
         std.sys.Clock.Live,
         std.sys.Random.Live,
         sql.sqlite.Memory,
-        StaticConfig(AppConfig { demo: true, open_registration: true, phone_pairing: true }),
+        bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: true }),
         http.SseHub.Memory(http.SseHubConfig {}),
         http.Client.Stub(http.ClientStubConfig.empty()),
         BloodApiExchange,
     } {
-        init_schema()?
-        seed_demo_data()?
+        bloodapi_core.init_schema()?
+        bloodapi_core.seed_demo_data()?
         let srv = http.TestServer.new()?
 
         // 1. Health & capabilities
@@ -40,8 +40,8 @@ test "health, auth lifecycle, demo seed, spaces, bots, and chat send/reply work 
         let cap = srv.get("/api/auth/capabilities")
         assert cap.status == 200u16
         let cap_j = std.json.Value.parse(cap.body_text() ?? "") ?? .Null
-        assert j_bool(cap_j, "passwordAuth", false)
-        assert j_bool(cap_j, "registrationOpen", false)
+        assert bloodapi_core.j_bool(cap_j, "passwordAuth", false)
+        assert bloodapi_core.j_bool(cap_j, "registrationOpen", false)
 
         // 2. Sign in with seeded demo account
         let login = srv.call(
@@ -56,56 +56,56 @@ test "health, auth lifecycle, demo seed, spaces, bots, and chat send/reply work 
         let me_res = call_rpc(srv, token, "", "me", "{}")
         assert me_res.status == 200u16
         let me_j = unwrap_rpc(me_res)
-        assert j_str(me_j, "email") == "demo@example.test"
+        assert bloodapi_core.j_str(me_j, "email") == "demo@example.test"
 
         let pref_res = call_rpc(srv, token, "", "preferences/update", "{\"botAvatarSet\":\"matte\"}")
         assert pref_res.status == 200u16
-        assert j_str(unwrap_rpc(pref_res), "botAvatarSet") == "matte"
+        assert bloodapi_core.j_str(unwrap_rpc(pref_res), "botAvatarSet") == "matte"
 
         // 4. spaces/list
         let sp_res = call_rpc(srv, token, "", "spaces/list", "{}")
         assert sp_res.status == 200u16
         let sp_j = unwrap_rpc(sp_res)
-        let cur_space = j_str(j_get(sp_j, "current"), "id")
+        let cur_space = bloodapi_core.j_str(bloodapi_core.j_get(sp_j, "current"), "id")
         assert cur_space == "spc_personal"
-        assert j_get(sp_j, "spaces").len() >= 2
+        assert bloodapi_core.j_get(sp_j, "spaces").len() >= 2
 
         // 5. bots/create & bots/get & bots/update
         let b_res = call_rpc(srv, token, cur_space, "bots/create", "{\"name\":\"Helper\",\"color\":\"#22C55E::shape_2\",\"notifyOnFinish\":false}")
         assert b_res.status == 200u16
-        let new_bot_id = j_str(unwrap_rpc(b_res), "id")
+        let new_bot_id = bloodapi_core.j_str(unwrap_rpc(b_res), "id")
         assert !new_bot_id.is_empty()
 
-        let b_get = call_rpc(srv, token, cur_space, "bots/get", "{\"botId\":${j_quote(new_bot_id)}}")
+        let b_get = call_rpc(srv, token, cur_space, "bots/get", "{\"botId\":${bloodapi_core.j_quote(new_bot_id)}}")
         assert b_get.status == 200u16
-        assert j_str(unwrap_rpc(b_get), "name") == "Helper"
+        assert bloodapi_core.j_str(unwrap_rpc(b_get), "name") == "Helper"
 
         // 6. threads/get & threads/send & threads/pins & threads/react & threads/createReplyPage
         let tg = call_rpc(srv, token, cur_space, "threads/get", "{\"botId\":\"bot_scout\"}")
         assert tg.status == 200u16
         let tg_j = unwrap_rpc(tg)
-        assert j_get(tg_j, "messages").len() >= 2
+        assert bloodapi_core.j_get(tg_j, "messages").len() >= 2
 
         let ts = call_rpc(srv, token, cur_space, "threads/send", "{\"botId\":\"bot_scout\",\"text\":\"Give me a status table for BloodBot\",\"clientNonce\":\"nonce-1\"}")
         assert ts.status == 200u16
 
         let tg2 = call_rpc(srv, token, cur_space, "threads/get", "{\"botId\":\"bot_scout\"}")
-        let msgs = j_get(unwrap_rpc(tg2), "messages")
+        let msgs = bloodapi_core.j_get(unwrap_rpc(tg2), "messages")
         assert msgs.len() >= 4
 
-        let last_msg_id = j_str(msgs.at(msgs.len() - 1) ?? .Null, "id")
-        let pin_r = call_rpc(srv, token, cur_space, "threads/setPin", "{\"botId\":\"bot_scout\",\"messageId\":${j_quote(last_msg_id)},\"pinned\":true}")
+        let last_msg_id = bloodapi_core.j_str(msgs.at(msgs.len() - 1) ?? .Null, "id")
+        let pin_r = call_rpc(srv, token, cur_space, "threads/setPin", "{\"botId\":\"bot_scout\",\"messageId\":${bloodapi_core.j_quote(last_msg_id)},\"pinned\":true}")
         assert pin_r.status == 200u16
         let pins_r = call_rpc(srv, token, cur_space, "threads/pins", "{\"botId\":\"bot_scout\"}")
         assert pins_r.status == 200u16
         assert unwrap_rpc(pins_r).len() >= 1
 
-        let rp = call_rpc(srv, token, cur_space, "threads/createReplyPage", "{\"botId\":\"bot_scout\",\"messageId\":${j_quote(last_msg_id)}}")
+        let rp = call_rpc(srv, token, cur_space, "threads/createReplyPage", "{\"botId\":\"bot_scout\",\"messageId\":${bloodapi_core.j_quote(last_msg_id)}}")
         assert rp.status == 200u16
-        let page_id = j_str(unwrap_rpc(rp), "pageId")
+        let page_id = bloodapi_core.j_str(unwrap_rpc(rp), "pageId")
         assert !page_id.is_empty()
 
-        let pg = call_rpc(srv, token, cur_space, "pages/get", "{\"pageId\":${j_quote(page_id)}}")
+        let pg = call_rpc(srv, token, cur_space, "pages/get", "{\"pageId\":${bloodapi_core.j_quote(page_id)}}")
         assert pg.status == 200u16
     }
 }
@@ -115,13 +115,13 @@ test "workspace apps, routines, vault, security, integrations, computers, and me
         std.sys.Clock.Live,
         std.sys.Random.Live,
         sql.sqlite.Memory,
-        StaticConfig(AppConfig { demo: true }),
+        bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true }),
         http.SseHub.Memory(http.SseHubConfig {}),
         http.Client.Stub(http.ClientStubConfig.empty()),
         BloodApiExchange,
     } {
-        init_schema()?
-        seed_demo_data()?
+        bloodapi_core.init_schema()?
+        bloodapi_core.seed_demo_data()?
         let srv = http.TestServer.new()?
 
         let login = srv.call(
@@ -158,7 +158,7 @@ test "workspace apps, routines, vault, security, integrations, computers, and me
 
         let mt = call_rpc(srv, token, sp, "mail/threads", "{\"folder\":\"inbox\"}")
         assert mt.status == 200u16
-        assert j_get(unwrap_rpc(mt), "threads").len() >= 1
+        assert bloodapi_core.j_get(unwrap_rpc(mt), "threads").len() >= 1
 
         let ml = call_rpc(srv, token, sp, "mail/labels/list", "{\"mailboxId\":\"mb_primary\"}")
         assert ml.status == 200u16
@@ -174,7 +174,7 @@ test "workspace apps, routines, vault, security, integrations, computers, and me
 
         let vr = call_rpc(srv, token, sp, "vault/reveal", "{\"scope\":\"account\",\"name\":\"GITHUB_TOKEN\"}")
         assert vr.status == 200u16
-        assert j_str(unwrap_rpc(vr), "value") == "ghp_demo123"
+        assert bloodapi_core.j_str(unwrap_rpc(vr), "value") == "ghp_demo123"
 
         let ar = call_rpc(srv, token, sp, "approvalRules/set", "{\"scope\":\"account\",\"matchKind\":\"tool\",\"matchValue\":\"shell\",\"effect\":\"always_allow\"}")
         assert ar.status == 200u16

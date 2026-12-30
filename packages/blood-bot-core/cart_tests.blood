@@ -1,0 +1,46 @@
+namespace bloodbot_core
+
+test "cart selects the original listing across blocks and sends only its thread reference" {
+    let s=State {signed:true,bot:"bot",chat_id:"thread"}
+    s.cart.thread="thread"
+    s.cart.items=std.json.Value.parse("[]")?
+    s.rows.push(std.json.Value.parse(r#"{"id":"m","blocks":[{"kind":"products","items":[{},{}]},{"kind":"text"},{"kind":"products","items":[{},{}]}]}"#)?)
+    let item=std.json.Value.parse(r#"{"cartable":true,"index":1}"#)?
+    assert cart_product(mut s,"0:2",item,"add")
+    assert s.out.len()==1
+    assert s.out[0].body.contains(r#""messageId":"m","index":3"#)
+    assert s.out[0].body.contains(r#""expectedThreadId":"thread""#)
+    assert !cart_product(mut s,"0:2",item,"add")
+    let pending=s.cart.pending.clone()
+    clear_history(mut s)
+    assert !cart_result(mut s,pending,200,.Null)
+    assert s.out.len()==1
+}
+
+test "checkout ignores cancelled requests and preserves edits while the server reads the cart" {
+    let s=State {signed:true,bot:"bot",chat_id:"thread",draft:"Keep"}
+    s.cart=Cart {thread:"thread",open:true,version:7,items:std.json.Value.parse(r#"[{"entryId":"a"}]"#)?}
+    assert !cart_action(mut s,"cart:clear:6")
+    assert cart_action(mut s,"cart:checkout:7")
+    let pending=s.cart.pending.clone()
+    assert cart_action(mut s,"cart:close")
+    assert !cart_result(mut s,pending,200,.Null)
+    s.cart.open=true
+    assert cart_action(mut s,"cart:checkout:7")
+    s.draft="New text"
+    let latest=s.cart.pending.clone()
+    assert cart_result(mut s,latest,200,std.json.Value.parse("[]")?)
+    assert s.cart.job==0 && s.draft=="New text" && s.out.len()==2
+}
+
+test "buy from a cart hands off just the selected entry and rejects peer actions" {
+    let s=State {signed:true,bot:"bot",chat_id:"thread"}
+    s.rows.push(std.json.Value.parse(r#"{"id":"m","blocks":[{"kind":"products","items":[{},{}]}]}"#)?)
+    s.cart=Cart {thread:"thread",items:std.json.Value.parse(r#"[{"messageId":"m","index":0,"entryId":"a"},{"messageId":"m","index":1,"entryId":"b"}]"#)?}
+    let item=std.json.Value.parse(r#"{"cartable":true,"index":1}"#)?
+    s.peer.id="peer"
+    assert !cart_product(mut s,"0:0",item,"buy")
+    s.peer.id=""
+    assert cart_product(mut s,"0:0",item,"buy")
+    assert s.cart.shown==r#"["b"]"# && s.out.len()==1 && s.out[0].path=="/rpc/threads/cart"
+}

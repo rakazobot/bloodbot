@@ -7,23 +7,18 @@ priv struct Flight {
 }
 priv struct Reader { ticket: http.ReactorTicket, body: http.BodyHandle }
 
-priv fn auth_get(path:str)->bool {
-    path=="/api/auth/capabilities" || path=="/api/auth/phone-pairing/list" || path.starts_with("/api/auth/verify-email?token=")
-}
 
-priv fn streaming_path(path:str)->bool {path.ends_with("/subscribe") || path=="/rpc/pages/followCollections"}
-priv fn streaming_key(key:str)->bool {key.ends_with("/live") || key.ends_with("/notices") || (key.contains("/page-list:") && key.ends_with(":watch"))}
 
-priv fn prepare(r: Request, move png:Vec<u8>, base: str, token: str, cfg: http.ClientReactorConfig) -> http.PreparedOpen fails { http.InvalidHeader, http.ClientError } {
+priv fn prepare(r: bloodbot_core.Request, move png:Vec<u8>, base: str, token: str, cfg: http.ClientReactorConfig) -> http.PreparedOpen fails { http.InvalidHeader, http.ClientError } {
     let req = if !r.point.is_empty() {
         http.ClientRequest.post("$base${r.path}").with_bytes_body(move png)
             .with_header("Content-Type","application/octet-stream")?.with_header("x-rakazo-file-name","screen-region.png")?
-    } else if auth_get(r.path) {http.ClientRequest.get("$base${r.path}")} else {http.ClientRequest.post("$base${r.path}").with_json_body(r.body)}
+    } else if bloodbot_core.auth_get(r.path) {http.ClientRequest.get("$base${r.path}")} else {http.ClientRequest.post("$base${r.path}").with_json_body(r.body)}
     req=req.with_header("Origin","rakazo://")?
     if r.path=="/api/auth/sign-up/email" {req=req.with_header("x-rakazo-signup-surface","desktop")?}
     if !token.is_empty() { req = req.with_bearer(token)? }
     if !r.space.is_empty() { req = req.with_header("x-rakazo-space-id", r.space)? }
-    if streaming_path(r.path) { req = req.with_header("Accept", "text/event-stream")?.with_timeout(http.ClientTimeout.streaming()) }
+    if bloodbot_core.streaming_path(r.path) { req = req.with_header("Accept", "text/event-stream")?.with_timeout(http.ClientTimeout.streaming()) }
     cfg.prepare_request(move req, .None, ["127.0.0.1"])?
 }
 
@@ -34,14 +29,14 @@ priv fn locate(active: Vec<Flight>, slot: u32, gen: u32) -> Option<u64> {
     .None
 }
 
-priv fn receive(mut f: Flight, chunk: http.ClientBodyChunk, mut inbox: Vec<Event>) -> bool {
-    if f.status == 200 && streaming_key(f.key) {
+priv fn receive(mut f: Flight, chunk: http.ClientBodyChunk, mut inbox: Vec<bloodbot_core.Event>) -> bool {
+    if f.status == 200 && bloodbot_core.streaming_key(f.key) {
         // Even if the parser rejects the final bytes, the subscription has ended.
         if chunk.done { f.status = 0 }
         let at: u64 = 0
         while at<chunk.data.len() {
             let .Ok(msg) = try f.parser.step(chunk.data.view_of(), mut at) else { return false }
-            if msg is .Some(item) { inbox.push(Event { action: f.key.clone(), value: item.data.clone(), status: 200 }) }
+            if msg is .Some(item) { inbox.push(bloodbot_core.Event { action: f.key.clone(), value: item.data.clone(), status: 200 }) }
         }
     } else {
         if f.bytes.len()+chunk.data.len()>16777216 { f.status = 0; return false }
@@ -57,9 +52,9 @@ priv fn response_value(f:Flight)->str {
     std.text.from_utf8(f.bytes) ?? ""
 }
 
-priv fn finish(mut active: Vec<Flight>, i: u64, mut inbox: Vec<Event>, error: bool) {
+priv fn finish(mut active: Vec<Flight>, i: u64, mut inbox: Vec<bloodbot_core.Event>, error: bool) {
     let f = active.remove(i) ?? { return }
-    inbox.push(Event { action: f.key.clone(), value: response_value(f), status: if error { 0 } else { f.status } })
+    inbox.push(bloodbot_core.Event { action: f.key.clone(), value: response_value(f), status: if error { 0 } else { f.status } })
 }
 
 priv fn read_next(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, move reader: Reader, now: u64) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -71,38 +66,16 @@ priv fn read_next(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, mo
     false
 }
 
-// Active-flight cancellation cannot see two requests queued during the same frame.
-priv fn take_batch(mut s: State) -> Vec<Request> {
-    let batch = std.mem.take(mut s.out)
-    batch.retain {r => (!r.key.contains("/speak:") && !r.key.contains("/region:") && !r.key.contains("/page-list:")) || !stale_request(s,r.key)}
-    if batch.len() > 1 {
-        let seen: Set<str> = Set.new()
-        batch.retain { r =>
-            if r.path == "/rpc/me" || r.path == "/rpc/threads/messages" || r.path == "/rpc/threads/get" || r.path == "/rpc/spaces/list" {
-                seen.insert(r.key.clone())
-            } else { true }
-        }
-    }
-    move batch
-}
 
-// Account requests survive chat switches, but never cross a sign-out.
-priv fn stale_request(s: State, key: str) -> bool {
-    if key.contains("/page-list:") {return !page_lists_active(s) || !key.starts_with("${s.generation}/page-list:${s.inspector.detail.review.preview.session}:")}
-    if key.contains("/region:") {return !region_current(s) || key!="${s.generation}/${s.point.pending}"}
-    if key.contains("/speak:") {return s.reading.id.is_empty() || key!=s.reading.request}
-    if account_action(key) {return !s.signed || !key.starts_with("${s.account}/")}
-    key!="bye" && !key.starts_with("${s.generation}/")
-}
 
-priv fn pump(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, mut active: Vec<Flight>, mut token: str, base: str, mut web:Vec<CloudCall>, mut s: State) needs { tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn pump(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, mut active: Vec<Flight>, mut token: str, base: str, mut web:Vec<CloudCall>, mut s: bloodbot_core.State) needs { tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if s.cloud {cloud_pump(mut web,mut token,mut s);return}
     let now = s.now
     let i = active.len()
     while i>0 {
         i -= 1
         let key = active[i].key.clone()
-        let stale = stale_request(s,key)
+        let stale = bloodbot_core.stale_request(s,key)
         for r in s.out { if r.key == key { stale = true } }
         if stale {
             let _ = core.submit_cancel(active[i].ticket, now)
@@ -115,10 +88,10 @@ priv fn pump(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, mut act
             let _ = try core.submit_close(move r.body, .Abort, now)
         } else { readers.push_linear(move r) }
     }
-    let requests = take_batch(mut s)
+    let requests = bloodbot_core.take_batch(mut s)
     for r in requests {
         let png:Vec<u8>=if r.point.is_empty() {[]} else {
-            let file=std.sys.Fs.read_regular_bounded(r.point,17825792) ?? {s.pending.push(Event {action:r.key.clone(),status:0,value:""});continue}
+            let file=std.sys.Fs.read_regular_bounded(r.point,17825792) ?? {s.pending.push(bloodbot_core.Event {action:r.key.clone(),status:0,value:""});continue}
             file.into_vec()
         }
         let req: Option<http.PreparedOpen> = try prepare(r, move png, base, token, core.config())
@@ -128,10 +101,10 @@ priv fn pump(mut core: http.ClientReactorCore, mut readers: Vec<Reader>, mut act
                 if (try core.submit_open(move prep, now)) is .Ok(ticket) {
                     active.push(Flight { key: r.key.clone(), ticket })
                 } else {
-                    s.pending.push(Event { action: r.key.clone(), value: "", status: 0 })
+                    s.pending.push(bloodbot_core.Event { action: r.key.clone(), value: "", status: 0 })
                 }
             }
-            .None => s.pending.push(Event { action: r.key.clone(), value: "", status: 0 })
+            .None => s.pending.push(bloodbot_core.Event { action: r.key.clone(), value: "", status: 0 })
         }
     }
     let _ = core.poll_once(.Some(0)) ?? 0

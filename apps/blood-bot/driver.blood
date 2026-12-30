@@ -1,26 +1,26 @@
 namespace bloodbot
 priv struct Driver { fixture: str = "" }
 priv fn driver_start(sh: ui.Window) -> Driver { Driver {} }
-priv fn drive(mut d: Driver, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut s: State, mut events: [ui.engine.HostEvent]) -> bool { true }
-priv fn report(mut d: Driver, mut sh: ui.Window, mut w: ui.Scene<Msg>, s: State, active: Vec<Flight>, changed: bool) {}
+priv fn drive(mut d: Driver, mut sh: ui.Window, mut w: ui.Scene<bloodbot_core.Msg>, mut s: bloodbot_core.State, mut events: [ui.engine.HostEvent]) -> bool { true }
+priv fn report(mut d: Driver, mut sh: ui.Window, mut w: ui.Scene<bloodbot_core.Msg>, s: bloodbot_core.State, active: Vec<Flight>, changed: bool) {}
 priv fn driver_close(mut d: Driver) {}
 
-priv fn driver_speech(mut s:State,mut speech:Vec<SpeechChild>)->bool needs {std.sys.Fs,std.sys.Process} {
-    speech_pump(mut s,mut speech)
+priv fn driver_speech(mut s:bloodbot_core.State,mut speech:Vec<bloodbot_core.SpeechChild>)->bool needs {std.sys.Fs,std.sys.Process} {
+    bloodbot_core.speech_pump(mut s,mut speech)
 }
 
-priv fn driver_reading(mut s:State,mut speakers:Vec<Speaker>)->bool needs {std.sys.Fs,std.sys.Process} {
-    speaker_pump(mut s,mut speakers)
+priv fn driver_reading(mut s:bloodbot_core.State,mut speakers:Vec<bloodbot_core.Speaker>)->bool needs {std.sys.Fs,std.sys.Process} {
+    bloodbot_core.speaker_pump(mut s,mut speakers)
 }
 
-priv fn driver_call_rpc(mut s:State,path:str,args:str) {
+priv fn driver_call_rpc(mut s:bloodbot_core.State,path:str,args:str) {
     let key=s.call.request.clone()
-    rpc(mut s,key,path,args)
+    bloodbot_core.rpc(mut s,key,path,args)
 }
 
-priv fn driver_call(mut s:State,mut pipes:Vec<CallPipe>,base:str,token:str)->bool needs {std.sys.Process,std.sys.Fs} {
-    call_pump(mut s,mut pipes,base,token)
+priv fn driver_call(mut s:bloodbot_core.State,mut pipes:Vec<bloodbot_core.CallPipe>,base:str,token:str)->bool needs {std.sys.Process,std.sys.Fs} {
+    bloodbot_core.call_pump(mut s,mut pipes,base,token)
 }
 
 priv fn driver_host_script()->str {"host.cjs"}
-priv fn driver_host_access(mut s:State) {read_access(mut s)}
+priv fn driver_host_access(mut s:bloodbot_core.State) {bloodbot_core.read_access(mut s)}

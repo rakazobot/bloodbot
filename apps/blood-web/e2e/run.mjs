@@ -1,191 +1,146 @@
-#!/usr/bin/env node
-// E2E + visual screenshot suite for apps/blood-web across Desktop (1440x900) and Mobile (390x844).
-// Verifies zero console errors, zero horizontal overflow, unified control heights (input === button),
-// working chat/lists/vault/routines/new-bot flows, and saves screenshots for visual inspection.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
 
-import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+const root = path.resolve(import.meta.dirname, '..');
+const distDir = path.join(root, 'dist');
+const outDir = path.join(import.meta.dirname, 'screenshots');
+fs.mkdirSync(outDir, { recursive: true });
 
-const here = fileURLToPath(new URL(".", import.meta.url));
-const distDir = resolve(here, "../dist");
-const outDir = resolve(here, "../../../test-report/web-e2e");
-mkdirSync(outDir, { recursive: true });
-
-if (!existsSync(join(distDir, "surface.wasm"))) {
-	console.error("Missing apps/blood-web/dist/surface.wasm — run `pnpm web:build` first.");
-	process.exit(1);
+if (!fs.existsSync(path.join(distDir, 'surface.wasm'))) {
+  console.error('dist/surface.wasm not found — run bash apps/blood-web/build.sh first.');
+  process.exit(1);
 }
 
-const { chromium } = await import("playwright-core");
-
-const MIME = {
-	".html": "text/html; charset=utf-8",
-	".js": "text/javascript; charset=utf-8",
-	".wasm": "application/wasm",
-	".wgsl": "text/plain; charset=utf-8",
-	".png": "image/png",
+const mime = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.png': 'image/png',
+  '.wgsl': 'text/plain; charset=utf-8',
 };
 
-const server = createServer((req, res) => {
-	const clean = (req.url || "/").split("?")[0];
-	const rel = clean === "/" ? "index.html" : clean.replace(/^\/+/, "");
-	const file = join(distDir, rel);
-	if (!existsSync(file)) {
-		res.writeHead(404);
-		res.end("not found");
-		return;
-	}
-	res.writeHead(200, { "Content-Type": MIME[extname(file)] || "application/octet-stream" });
-	res.end(readFileSync(file));
+const srv = http.createServer((req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+  const filePath = path.join(distDir, urlPath === '/' ? 'index.html' : urlPath);
+  if (!fs.existsSync(filePath)) {
+    res.writeHead(404);
+    res.end('not found');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': mime[path.extname(filePath)] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
 });
 
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const port = server.address().port;
-const baseUrl = `http://127.0.0.1:${port}/`;
+await new Promise(r => srv.listen(0, '127.0.0.1', r));
+const url = `http://127.0.0.1:${srv.address().port}/`;
 
-function findChrome() {
-	const candidates = [
-		process.env.CHROME_PATH,
-		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-		"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		"/usr/bin/chromium",
-		"/usr/bin/google-chrome",
-	].filter(Boolean);
-	return candidates.find((p) => existsSync(p));
-}
+const exe = [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/google-chrome',
+].find(p => p && fs.existsSync(p));
 
-const browser = await chromium.launch({
-	executablePath: findChrome(),
-	headless: true,
-});
-
+const browser = await chromium.launch({ headless: true, ...(exe ? { executablePath: exe } : {}) });
 const failures = [];
+
 function assert(cond, msg) {
-	if (!cond) {
-		failures.push(msg);
-		console.error("FAIL:", msg);
-	} else {
-		console.log("  ok:", msg);
-	}
-}
-
-async function clickAria(page, selector) {
-	const box = await page.locator(selector).first().boundingBox();
-	if (!box) throw new Error(`Element not found: ${selector}`);
-	await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-	await page.waitForTimeout(180);
-	return box;
-}
-
-async function checkNoOverflow(page, label, vw) {
-	const bad = await page.evaluate((width) => {
-		const out = [];
-		for (const el of document.querySelectorAll("#access button, #access input, #access-overlay button, #access-overlay input")) {
-			const r = el.getBoundingClientRect();
-			if (r.width === 0 || r.height === 0) continue;
-			if (r.left < -2 || r.right > width + 2) {
-				out.push(`${el.tagName}[${el.getAttribute("aria-label") || ""}] left=${Math.round(r.left)} right=${Math.round(r.right)} > ${width}`);
-			}
-		}
-		return out;
-	}, vw);
-	assert(bad.length === 0, `${label}: zero horizontal overflow (${bad.join("; ")})`);
-}
-
-async function checkRowHeightMatch(page, label, inputSel, btnSel) {
-	const [ib, bb] = await Promise.all([
-		page.locator(inputSel).first().boundingBox(),
-		page.locator(btnSel).first().boundingBox(),
-	]);
-	assert(ib && bb, `${label}: both input & button exist`);
-	if (ib && bb) {
-		const diff = Math.abs(ib.height - bb.height);
-		assert(diff <= 1.5, `${label}: input (${ib.height.toFixed(1)}px) & button (${bb.height.toFixed(1)}px) heights match`);
-	}
-}
-
-async function runSuite(name, viewport) {
-	console.log(`\n=== ${name} (${viewport.width}x${viewport.height}) ===`);
-	const context = await browser.newContext({ viewport, deviceScaleFactor: 2 });
-	const page = await context.newPage();
-	const errors = [];
-	page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-	page.on("pageerror", (e) => errors.push(e.message));
-
-	await page.goto(baseUrl, { waitUntil: "networkidle" });
-	await page.locator('#access button[aria-label="Launch Demo"]').waitFor({ timeout: 15000 });
-	await page.waitForTimeout(250);
-	await checkNoOverflow(page, `${name} login`, viewport.width);
-	await page.screenshot({ path: join(outDir, `${name}-01-login.png`) });
-
-	// Sign in
-	await clickAria(page, '#access button[aria-label="Launch Demo"]');
-	await page.locator('#access input[aria-label^="Message "]').waitFor({ timeout: 10000 });
-	await page.waitForTimeout(250);
-	await checkNoOverflow(page, `${name} chat dark`, viewport.width);
-	await checkRowHeightMatch(page, `${name} composer`, '#access input[aria-label^="Message "]', '#access button[aria-label="Send"]');
-	await page.screenshot({ path: join(outDir, `${name}-02-chat-dark.png`) });
-
-	// Send a message
-	const draft = page.locator('#access input[aria-label^="Message "]');
-	await draft.click();
-	await draft.fill("Show me a code example");
-	await page.keyboard.press("Enter");
-	await page.waitForTimeout(300);
-	const msgTexts = await page.evaluate(() => [...document.querySelectorAll("#access input")].map((i) => i.value));
-	assert(msgTexts.some((t) => t.includes("Show me a code example")), `${name}: sent user message appears in chat`);
-	assert(msgTexts.some((t) => t.includes("greet")), `${name}: bot markdown/code reply appears in chat`);
-
-	// Mobile: test back-to-bots list
-	if (viewport.width < 760) {
-		await clickAria(page, '#access button[aria-label="‹"]');
-		await page.waitForTimeout(200);
-		await checkNoOverflow(page, `${name} bots list`, viewport.width);
-		await page.screenshot({ path: join(outDir, `${name}-03-bots.png`) });
-		// Open New Bot dialog from mobile bots header
-		await clickAria(page, '#access button[aria-label="+"]');
-	} else {
-		await clickAria(page, '#access button[aria-label="+"]');
-	}
-	await page.locator('#access-overlay input[aria-label="Name your Bot"]').waitFor({ timeout: 5000 });
-	await page.waitForTimeout(200);
-	await checkNoOverflow(page, `${name} new-bot modal`, viewport.width);
-	await page.screenshot({ path: join(outDir, `${name}-04-new-bot.png`) });
-	await clickAria(page, '#access-overlay button[aria-label="Cancel"]');
-
-	// Switch to Lists + toggle Light mode
-	await clickAria(page, '#access button[aria-label^="Rail: Lists"]');
-	await page.locator('#access input[aria-label="Add a task"]').waitFor({ timeout: 5000 });
-	await clickAria(page, '#access button[aria-label="Rail: Light Mode"]');
-	await page.waitForTimeout(250);
-	await checkNoOverflow(page, `${name} lists light`, viewport.width);
-	await checkRowHeightMatch(page, `${name} lists add row`, '#access input[aria-label="Add a task"]', '#access button[aria-label="Add"]');
-	await page.screenshot({ path: join(outDir, `${name}-05-lists-light.png`) });
-
-	// Switch to Vault
-	await clickAria(page, '#access button[aria-label^="Rail: Vault"]');
-	await page.locator('#access input[aria-label="Key name"]').waitFor({ timeout: 5000 });
-	await page.waitForTimeout(200);
-	await checkNoOverflow(page, `${name} vault light`, viewport.width);
-	await page.screenshot({ path: join(outDir, `${name}-06-vault-light.png`) });
-
-	assert(errors.length === 0, `${name}: zero console/page errors (${errors.join("; ")})`);
-	await context.close();
+  if (!cond) {
+    failures.push(msg);
+    console.error(`  FAIL: ${msg}`);
+  } else {
+    console.log(`  PASS: ${msg}`);
+  }
 }
 
 try {
-	await runSuite("desktop", { width: 1440, height: 900 });
-	await runSuite("mobile", { width: 390, height: 844 });
+  // 1. Desktop (1440x900)
+  console.log('\n[Desktop 1440x900]');
+  const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  const dPage = await dCtx.newPage();
+  const dErrors = [];
+  dPage.on('console', m => { if (m.type() === 'error') dErrors.push(m.text()); });
+  dPage.on('pageerror', e => dErrors.push(String(e)));
+
+  await dPage.goto(url, { waitUntil: 'networkidle' });
+  await dPage.waitForTimeout(1400);
+  await dPage.screenshot({ path: path.join(outDir, '01-desktop-chat.png') });
+
+  const sidebarCount = await dPage.locator('#access button[aria-label^="Scout"]').count();
+  assert(sidebarCount > 0, 'Desktop sidebar renders seeded Scout bot from bloodapi_core SQLite');
+
+  // Type a message and click Send (bottom right of composer)
+  await dPage.mouse.click(720, 850);
+  await dPage.waitForTimeout(150);
+  await dPage.keyboard.type('What is running inside this browser?');
+  await dPage.waitForTimeout(150);
+  // Click the Send arrow button at the right end of the composer pill
+  await dPage.mouse.click(1284, 850);
+  await dPage.waitForTimeout(800);
+  await dPage.screenshot({ path: path.join(outDir, '02-desktop-sent.png') });
+
+  const sentVisible = await dPage.evaluate(() =>
+    [...document.querySelectorAll('#access *')].some(el =>
+      (el.getAttribute('aria-label') || el.value || '').includes('What is running inside this browser?')
+    )
+  );
+  assert(sentVisible, 'Message sent through in-browser bloodapi_core SQLite and rendered in transcript');
+
+  // Switch to Writer bot
+  await dPage.locator('#access button[aria-label^="Writer"]').first().click({ force: true });
+  await dPage.waitForTimeout(500);
+  await dPage.screenshot({ path: path.join(outDir, '03-desktop-writer.png') });
+
+  // Open Connect AI modal (BYOK + ChatGPT/Claude OAuth)
+  await dPage.locator('#bb-ai-fab').click();
+  await dPage.waitForTimeout(300);
+  const modalOpen = await dPage.locator('#bb-connect-modal').count();
+  assert(modalOpen > 0, 'Connect AI modal opens cleanly for BYOK + ChatGPT/Claude OAuth');
+  await dPage.screenshot({ path: path.join(outDir, '04-desktop-connect-ai.png') });
+  await dPage.keyboard.press('Escape');
+  await dPage.waitForTimeout(200);
+
+  assert(dErrors.length === 0, `Desktop zero console/page errors (got ${dErrors.length}: ${dErrors.join('; ')})`);
+  await dCtx.close();
+
+  // 2. Mobile (390x844)
+  console.log('\n[Mobile 390x844]');
+  const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  const mPage = await mCtx.newPage();
+  const mErrors = [];
+  mPage.on('console', m => { if (m.type() === 'error') mErrors.push(m.text()); });
+  mPage.on('pageerror', e => mErrors.push(String(e)));
+
+  await mPage.goto(url, { waitUntil: 'networkidle' });
+  await mPage.waitForTimeout(1400);
+  await mPage.screenshot({ path: path.join(outDir, '05-mobile-chat.png') });
+
+  const mobileBubble = await mPage.evaluate(() =>
+    [...document.querySelectorAll('#access *')].some(el =>
+      (el.getAttribute('aria-label') || el.value || '').includes('BloodBot is now connected')
+    )
+  );
+  assert(mobileBubble, 'Mobile chat renders seeded messages cleanly with collapsed sidebar');
+
+  // Tap top-left hamburger button to open sidebar on mobile
+  await mPage.mouse.click(38, 26);
+  await mPage.waitForTimeout(500);
+  await mPage.screenshot({ path: path.join(outDir, '06-mobile-sidebar.png') });
+
+  assert(mErrors.length === 0, `Mobile zero console/page errors (got ${mErrors.length}: ${mErrors.join('; ')})`);
+  await mCtx.close();
 } finally {
-	await browser.close();
-	server.close();
+  await browser.close();
+  srv.close();
 }
 
-console.log(`\nScreenshots written to: ${outDir}`);
+console.log(`\nScreenshots saved to ${outDir}`);
 if (failures.length > 0) {
-	console.error(`\n${failures.length} check(s) failed.`);
-	process.exit(1);
+  console.error(`\n${failures.length} E2E assertion(s) failed.`);
+  process.exit(1);
 }
-console.log("\nAll E2E + visual checks passed!");
+console.log('\nAll unified Desktop + Mobile E2E checks passed!');

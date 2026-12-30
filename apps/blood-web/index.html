@@ -8,9 +8,9 @@
   <link rel="icon" type="image/png" href="./icon.png" />
   <style>
     :root {
-      --input-fg: #f2f2f5;
-      --input-ph: #8e8e9a;
-      --rail-icon: #9c9ca6;
+      --input-fg: #17171a;
+      --input-ph: #70707a;
+      --rail-icon: #64646e;
       --rail-icon-active: #ffffff;
     }
     html, body {
@@ -19,7 +19,7 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #101012;
+      background: #ffffff;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
     }
     #surface {
@@ -27,11 +27,10 @@
       width: 100vw;
       height: 100dvh;
     }
-    #surface:has(#access button[aria-label="Dark Mode"]),
-    #surface:has(#access button[aria-label="Rail: Dark Mode"]) {
-      --input-fg: #17171a;
-      --input-ph: #70707a;
-      --rail-icon: #64646e;
+    #surface.dark {
+      --input-fg: #f2f2f5;
+      --input-ph: #8e8e9a;
+      --rail-icon: #9c9ca6;
     }
     #surface > canvas,
     #surface > #access {
@@ -40,10 +39,10 @@
       width: 100%;
       height: 100%;
     }
-    #surface input {
+    #surface input, #surface textarea {
       color: var(--input-fg);
       caret-color: #dc2626;
-      font: 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      font: 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
     }
     #surface input::placeholder {
       color: var(--input-ph);
@@ -190,8 +189,9 @@
     <canvas id="labels"></canvas>
     <div id="access"></div>
   </div>
+  <button id="bb-ai-fab" type="button" title="Connect ChatGPT, Claude, or API key" style="position:fixed;top:10px;right:12px;z-index:50;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(0,0,0,0.12);background:rgba(255,255,255,0.92);color:#17171a;font:600 12px/1 -apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.08);backdrop-filter:blur(8px);"><span id="bb-ai-dot" style="width:7px;height:7px;border-radius:50%;background:#dc2626;"></span><span id="bb-ai-label">Connect AI</span></button>
   <!-- llm-bridge.js wraps WebAssembly.instantiate before host.js loads -->
-  <script type="module" src="./llm-bridge.js?v=8"></script>
+  <script type="module" src="./llm-bridge.js?v=9"></script>
   <!-- host.js automatically calls start() when #surface exists -->
   <script type="module" src="./js/host.js"></script>
 </body>

@@ -41,8 +41,13 @@ function saveConfig(cfg) {
 }
 
 function syncWasmActive() {
+  const cfg = loadConfig()
+  const active = !!cfg
+  const dot = document.getElementById('bb-ai-dot')
+  const lbl = document.getElementById('bb-ai-label')
+  if (dot) dot.style.background = active ? '#16a34a' : '#dc2626'
+  if (lbl) lbl.textContent = active ? `${cfg.provider} connected` : 'Connect AI'
   if (!wasmExports || surfaceHandle === null) return
-  const active = !!loadConfig()
   try {
     wasmExports.set_llm_active?.(surfaceHandle, active ? 1 : 0)
     pokeSurface()
@@ -50,14 +55,8 @@ function syncWasmActive() {
 }
 
 function pokeSurface() {
-  // Clicking the noop logo button fires A11Y_ACT.press -> on("noop") -> guaranteed draw() + repaint
-  const logo = document.querySelector('#access button[aria-label="Blood Bot logo"]')
-  if (logo) {
-    logo.click()
-    return
-  }
   const s = document.getElementById('surface')
-  if (s) s.dispatchEvent(new PointerEvent('pointermove', { clientX: 1, clientY: 1, isPrimary: true }))
+  if (s) s.dispatchEvent(new PointerEvent('pointermove', { clientX: 2, clientY: 2, isPrimary: true }))
 }
 
 function deliverReply(text) {
@@ -413,6 +412,12 @@ function openConnectModal() {
     }
   }
 }
+
+window.addEventListener('DOMContentLoaded', () => {
+  const fab = document.getElementById('bb-ai-fab')
+  if (fab) fab.onclick = () => openConnectModal()
+  syncWasmActive()
+})
 
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape' && document.getElementById('bb-connect-modal')) {

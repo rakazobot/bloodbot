@@ -1,24 +1,142 @@
 namespace bloodweb
 
+priv fn next_rand(h: u64) -> u64 {
+    let x = match std.hot.try_box_take<u64>(h) {
+        .Some(v) => v,
+        .None => 0x9e3779b97f4a7c15u64,
+    }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    std.hot.box_put<u64>(h, x)
+    x
+}
+
+priv layer WebRandom(seed_box: u64): std.sys.Random {
+    fn bytes(len: u64) -> Vec<u8> fails { std.os.Errno } {
+        let x = next_rand(seed_box)
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            x = x ^ (x << 13u64)
+            x = x ^ (x >> 7u64)
+            x = x ^ (x << 17u64)
+            out.push((x & 0xffu64).to_u8())
+        }
+        move out
+    }
+}
+
 struct AppState {
-    model: Model
-    surface: ui.web.Surface<Msg>
+    state: bloodbot_core.State
+    surface: ui.web.Surface<bloodbot_core.Msg>
+    token: str = ""
+    db_image: Vec<u8> = []
+    llm_connected: bool = false
+    rng_box: u64 = 0u64
+    width: f32 = 1280.0
+    height: f32 = 800.0
+}
+
+priv fn dispatch_one(r: bloodbot_core.Request, mut token: str, signed: bool) -> (u64, str, bool) needs { sql.Db, bloodapi_core.ConfigSvc, bloodapi_core.EventBus, bloodapi_core.LlmSvc, std.sys.Clock, std.sys.Random } {
+    if bloodbot_core.streaming_path(r.path) {
+        return (0u64, "", true)
+    }
+    let bearer = if signed || r.key == "bye" { token.clone() } else { "" }
+    if r.key == "bye" { token = "" }
+    let req = bloodapi_core.ApiReq {
+        body: r.body.clone(),
+        bearer,
+        space_id: r.space.clone(),
+    }
+    let res = bloodapi_core.dispatch_path(r.path, req)
+    if r.key.ends_with("/session") && res.status == 200u16 && !res.auth_token.is_empty() {
+        token = res.auth_token.clone()
+    }
+    let is_send = r.path == "/rpc/threads/send" && res.status == 200u16
+    (res.status.to_u64(), res.body, is_send)
+}
+
+priv fn pump_events_only(mut s: bloodbot_core.State) -> bool needs { std.sys.Clock } {
+    let events = std.mem.take(mut s.pending)
+    if events.is_empty() { return false }
+    let changed = false
+    for ev in events {
+        if (ev.action.starts_with("calendar-") && bloodbot_core.calendar_action(mut s, ev.action)) || bloodbot_core.update(mut s, ev) {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn pump_with_db(mut app: AppState) -> bool needs { sql.Db, sql.sqlite.Sqlite, bloodapi_core.ConfigSvc, bloodapi_core.EventBus, bloodapi_core.LlmSvc, std.sys.Clock, std.sys.Random } {
+    let changed = false
+    let round = 0u64
+    while round < 8u64 && (!app.state.out.is_empty() || !app.state.pending.is_empty()) {
+        round += 1u64
+        if pump_events_only(mut app.state) { changed = true }
+        let batch = bloodbot_core.take_batch(mut app.state)
+        if batch.is_empty() { break }
+        let need_refresh = false
+        for r in batch {
+            let (status, body, is_send) = dispatch_one(r, mut app.token, app.state.signed)
+            if status > 0u64 {
+                app.state.pending.push(bloodbot_core.Event { action: r.key.clone(), value: body, status })
+            }
+            if is_send { need_refresh = true }
+        }
+        if pump_events_only(mut app.state) { changed = true }
+        if need_refresh {
+            bloodbot_core.refresh(mut app.state)
+        }
+    }
+    if (try sql.sqlite.Sqlite.export_bytes()) is .Ok(bytes) {
+        app.db_image = move bytes
+    }
+    changed
 }
 
 @export("open_surface")
 pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
-    let model = init_model()
-    std.hot.box_new<AppState>(AppState {
-        model: move model,
-        surface: ui.web.Surface.open<Msg>(width, height, reduced),
-    })
+    let _ = reduced
+    let st = bloodbot_core.State {
+        cloud: false,
+        origin: "http://local",
+        sidebar: width >= 760.0,
+        access: bloodbot_core.Access { password: true, otp: true },
+    }
+    load_web_assets(mut st)
+
+    let app = AppState {
+        state: move st,
+        surface: ui.web.Surface.open_with_capacity<bloodbot_core.Msg>(512u64, width, height, false),
+        rng_box: std.hot.box_new<u64>(0x517cc1b727220a95u64),
+        width,
+        height,
+    }
+
+    let _ = try {
+        provide {
+            std.sys.Clock.Fixed,
+            WebRandom(app.rng_box),
+            sql.sqlite.Memory,
+            bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: false }),
+            bloodapi_core.NoopEventBus,
+            bloodapi_core.DemoLlmSvc,
+        } {
+            bloodapi_core.init_schema()?
+            bloodapi_core.seed_demo_data()?
+            // Auto-sign-in into the seeded demo workspace so visitors land directly in Blood Bot.
+            app.state.pending.push(bloodbot_core.Event { action: "demo", value: "", status: 0 })
+            let _ = pump_with_db(mut app)
+            if app.state.signed { app.state.connected = true }
+        }
+    }
+    std.hot.box_new<AppState>(move app)
 }
 
 @export("close_surface")
 pub fn close_surface(handle: u64) -> bool {
-    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
-    close_model_db(s.model.db_handle)
-    std.hot.box_put<AppState>(handle, move s)
     std.hot.try_box_drop<AppState>(handle)
 }
 
@@ -28,7 +146,32 @@ pub fn step_surface(
 ) -> u32 {
     let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
     defer { std.hot.box_put<AppState>(handle, move s) }
-    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    s.state.now = now_ns
+    let h = s.surface.step_with(mut s.state, now_ns, kind, mods, a, b, bloodbot_core.draw, bloodbot_core.on)
+    let changed = false
+    provide { std.sys.Clock.Fixed } {
+        if pump_events_only(mut s.state) { changed = true }
+    }
+    if !s.state.out.is_empty() {
+        let rng = s.rng_box
+        let img = std.mem.take(mut s.db_image)
+        let _ = try {
+            provide {
+                std.sys.Clock.Fixed,
+                WebRandom(rng),
+                sql.sqlite.OpenBytes(move img, sql.sqlite.MemoryOptions {}),
+                bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: false }),
+                bloodapi_core.NoopEventBus,
+                bloodapi_core.DemoLlmSvc,
+            } {
+                if pump_with_db(mut s) { changed = true }
+            }
+        }
+    }
+    if changed {
+        s.surface.win.invalidate()
+        h = s.surface.step_with(mut s.state, now_ns, 0u32, 0u32, 0i32, 0i32, bloodbot_core.draw, bloodbot_core.on)
+    }
     ui.web.write_header(h, mut header)
 }
 
@@ -38,7 +181,30 @@ pub fn edit_surface(
 ) -> bool {
     let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
     defer { std.hot.box_put<AppState>(handle, move s) }
-    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+    s.state.now = time_ns
+    let ok = s.surface.edit_with(mut s.state, id, time_ns, basis, command, anchor, caret, data, bloodbot_core.draw, bloodbot_core.on)
+    let changed = false
+    provide { std.sys.Clock.Fixed } {
+        if pump_events_only(mut s.state) { changed = true }
+    }
+    if !s.state.out.is_empty() {
+        let rng = s.rng_box
+        let img = std.mem.take(mut s.db_image)
+        let _ = try {
+            provide {
+                std.sys.Clock.Fixed,
+                WebRandom(rng),
+                sql.sqlite.OpenBytes(move img, sql.sqlite.MemoryOptions {}),
+                bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: false }),
+                bloodapi_core.NoopEventBus,
+                bloodapi_core.DemoLlmSvc,
+            } {
+                if pump_with_db(mut s) { changed = true }
+            }
+        }
+    }
+    if changed { s.surface.win.invalidate() }
+    ok
 }
 
 @export("read_surface_text")
@@ -141,7 +307,7 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
 pub fn set_llm_active(handle: u64, active: bool) -> bool {
     let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
     defer { std.hot.box_put<AppState>(handle, move s) }
-    s.model.llm_connected = active
+    s.llm_connected = active
     true
 }
 
@@ -150,12 +316,28 @@ pub fn set_llm_reply(handle: u64, data: [u8]) -> bool {
     let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
     defer { std.hot.box_put<AppState>(handle, move s) }
     let reply = std.text.from_utf8_slice(data) ?? ""
-    if reply.is_empty() { return false }
-    if std.hot.try_box_take<bsqlite.Database>(s.model.db_handle) is .Some(db) {
-        db_replace_last_bot_message(mut db, s.model.active_bot, reply)
-        std.hot.box_put<bsqlite.Database>(s.model.db_handle, move db)
-        refresh_all(mut s.model)
-        return true
+    if reply.is_empty() || s.state.bot.is_empty() { return false }
+    let img = std.mem.take(mut s.db_image)
+    let rng = s.rng_box
+    let ok = false
+    let _ = try {
+        provide {
+            std.sys.Clock.Fixed,
+            WebRandom(rng),
+            sql.sqlite.OpenBytes(move img, sql.sqlite.MemoryOptions {}),
+            bloodapi_core.StaticConfig(bloodapi_core.AppConfig { demo: true, open_registration: true, phone_pairing: false }),
+            bloodapi_core.NoopEventBus,
+            bloodapi_core.DemoLlmSvc,
+        } {
+            ok = bloodapi_core.replace_latest_bot_message(s.state.bot, reply)
+            if ok {
+                bloodbot_core.refresh(mut s.state)
+                let _ = pump_with_db(mut s)
+                s.surface.win.invalidate()
+            } else if (try sql.sqlite.Sqlite.export_bytes()) is .Ok(bytes) {
+                s.db_image = move bytes
+            }
+        }
     }
-    false
+    ok
 }

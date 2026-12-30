@@ -1,0 +1,9 @@
+namespace bloodbot_core
+
+pub fn driver_call_rpc(mut s: State, path: str, args: str) {
+    let key = s.call.request.clone()
+    rpc(mut s, key, path, args)
+}
+
+pub fn driver_host_script() -> str { "host.cjs" }
+pub fn driver_host_access(mut s: State) { read_access(mut s) }

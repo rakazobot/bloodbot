@@ -1,0 +1,162 @@
+namespace bloodbot_core
+
+@derive(std.Json)
+pub struct Event { pub action: str, pub value: str, pub status: u64 }
+pub struct Request { pub key: str, pub path: str, pub body: str, pub space: str, pub point:str="" }
+pub struct Timer { pub key: str, pub at: u64 }
+pub struct Draft {
+    pub text: str = "", pub nonce: str = "", pub request: str = ""
+    pub attachment: str = "", pub filename: str = "", pub mention: str = ""
+    pub reply: str = "", pub quote_text: str = ""
+}
+pub struct State {
+    pub reply_page:ReplyPage=ReplyPage {}
+    pub external:ExternalLink=ExternalLink {}
+    pub helper_labels:std.json.Value=.Null, pub helpers:Helpers=Helpers {}
+    pub schedules:std.json.Value=.Null
+    pub host:Hosting=Hosting {}
+    pub mail_drafts:Map<str,MailDraft>=Map.new()
+    pub skips:ImageSkips=ImageSkips {}
+    pub reading:Reading=Reading {}, pub last_spoken:str="", pub focused:bool=false
+    pub quick:MenuChat=MenuChat {}
+    pub calls:Calls=Calls {}
+    pub call:LiveCall=LiveCall {}, pub chat_id:str=""
+    pub dictation:Dictation=Dictation {}, pub voice_policy:std.json.Value=.Null
+    pub side:SideChat=SideChat {}, pub side_drafts:Map<str,str>=Map.new()
+    pub products:Products=Products {}, pub cart:Cart=Cart {}
+    pub chart:ChartView=ChartView {}
+    pub peer:Peer=Peer {}, pub exchanges:Exchanges=Exchanges {}
+    pub undo:ChatUndo=ChatUndo {}
+    pub approval_modes:std.json.Value = .Null
+    pub event_labels:std.json.Value=.Null, pub handoff:str=""
+    pub meeting_labels:std.json.Value=.Null
+    pub builtin_tools:std.json.Value = .Null, pub open_path:str=""
+    pub recovery:Recovery=Recovery {}
+    pub access:Access=Access {}, pub origin:str="", pub server_input:str=""
+    pub cloud:bool=false, pub code:bool=false, pub signing:bool=false, pub checking:bool=false
+    pub rail_offset:f32=0.0, pub rail_max:f32=0.0, pub rail_until:u64=0, pub rail_from:f32=0.0, pub rail_delta:f32=0.0
+    pub questions: Questions = Questions {}
+    pub guide:Checklist=Checklist {}, pub mentioning:bool=false
+    pub summary:ReactionSummary=ReactionSummary {}
+    pub reactions:std.json.Value=.Null, pub pins:std.json.Value=.Null, pub reacting:bool=false
+    pub workspace_apps:std.json.Value=.Null, pub browser:AppBrowser=AppBrowser {}, pub wall:i64=0, pub next_wake:i64=0
+    pub chat_menu:ChatMenu=ChatMenu {}
+    pub activity:Activity = Activity {}
+    pub organize:Organize=Organize {}
+    pub menu:str = "", pub creation:NewBot = NewBot {}, pub palette:std.json.Value = .Null
+    pub collapsed:Set<str> = Set.new(), pub menu_query:str = ""
+    pub settings:Settings = Settings {}, pub inspector:Inspector = Inspector {}
+    pub takeover:Takeover=Takeover {}
+    pub work: Workspace = Workspace {}
+    pub loading_until: u64 = 0
+    pub stamps: Map<str, str> = Map.new(), pub date: str = ""
+    pub symbols:Map<str,ui.ImageId> = Map.new()
+    pub avatars: Vec<ui.ImageId> = []
+    pub out: Vec<Request> = [], pub timers: Vec<Timer> = [], pub now: u64 = 0
+    pub email: str = "", pub password: str = "", pub name: str = "", pub draft: str = "", pub query: str = ""
+    pub point:Region=Region {}
+    pub picking: bool = false, pub saving: std.json.Value = .Null, pub sidebar: bool = true
+    pub search: bool = false, pub selected: str = "", pub copy: str = "", pub reply: str = "", pub quote_text: str = "", pub serial: u64 = 0
+    pub picks: Map<str, bool> = Map.new()
+    pub pending: Vec<Event> = []
+
+    pub dark: bool = false, pub signed: bool = false, pub creating: bool = false
+    pub space: str = "", pub spaces: std.json.Value = .Null, pub bots: std.json.Value = .Null
+    pub groups: std.json.Value = .Null, pub members: std.json.Value = .Null, pub mention: str = ""
+    pub bot: str = "", pub title: str = "", pub index: u64 = 0
+    pub drafts: Map<str, Draft> = Map.new()
+    pub recent: Vec<RecentChat> = [], pub chat_space: str = "", pub previewing: bool = false
+    pub rows: Vec<std.json.Value> = [], pub older: str = "", pub scroll: u64 = 0
+    pub busy: bool = false, pub replies: Vec<LiveReply> = [], pub error: str = "", pub failed: str = "", pub retryable: bool = false
+    pub cursor: i64 = -1, pub generation: u64 = 0, pub account: u64 = 0, pub connected: bool = false
+    // An attachment-only send has empty text even while its response is pending.
+    pub sending: Option<str> = .None, pub nonce: str = "", pub sent_payload: str = ""
+    pub attachment: str = "", pub filename: str = "", pub waiting: Set<str> = Set.new()
+}
+
+pub fn get(data: std.json.Value, key: str) -> std.json.Value {
+    data.get(key) ?? .Null
+}
+
+pub fn field(data: std.json.Value, key: str) -> str {
+    get(data, key).as_str() ?? ""
+}
+
+pub struct Msg { pub key: str, pub label: str = "", pub delta:f32=0.0 }
+
+pub fn click(key: str, label: str) -> Msg { Msg { key: key.clone(), label: label.clone() } }
+pub fn on(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if ringing(s) is .Some(_) && m.key!="quit" {
+        if m.key.starts_with("incoming-") {s.pending.push(Event {action:m.key.clone(),value:"",status:0})}
+        return move c
+    }
+    if s.call.session!=0 && m.key!="quit" {
+        if m.key=="call-text" {s.call.text=m.label.clone()}
+        else if m.key.starts_with("call-") || m.key=="dismiss" {s.pending.push(Event {action:m.key.clone(),value:"",status:0})}
+        return move c
+    }
+    if m.key.starts_with("outgoing-line:") || m.key.starts_with("outgoing-field:") {outgoing_input(mut s.questions.draft,m.key,m.label);return move c}
+    if m.key.starts_with("tool-edit:") {
+        s.questions.values.insert(std.text.strip_prefix(m.key,"tool-edit:") ?? "",m.label.clone())
+        return move c
+    }
+    if m.key=="remote-text" {s.work.remote.text=m.label.clone();return move c}
+    if m.key.starts_with("calendar-field-") {calendar_input(mut s,m.key,m.label);return move c}
+    if m.key=="mail-label-name" {mail_labels_input(mut s,m.label);return move c}
+    if m.key.starts_with("mail-line:") || m.key.starts_with("mail-edit-") {mail_input(mut s,m.key,m.label);return move c}
+    if m.key.starts_with("list-line:") {list_input(mut s.browser,m.key,m.label);return move c}
+    if m.key=="record-query" {let _=filter_records(mut s,m.label,s.browser.include_deleted);return move c}
+    if m.key.starts_with("record-line:") {record_input(mut s.browser,m.key,m.label);return move c}
+    if m.key.starts_with("vault-field-") {vault_input(mut s,m.key,m.label);return move c}
+    if m.key=="feedback-text" || m.key=="trusted-site-input" {extras_input(mut s,m.key,m.label);return move c}
+    if m.key.starts_with("settings-line:") {settings_input(mut s,m.key,m.label);return move c}
+    if m.key.starts_with("organize-edit-") {organize_input(mut s,m.key,m.label);return move c}
+    if m.key.starts_with("inspect-edit-") { inspector_input(mut s,m.key,m.label); return move c }
+    if m.key=="rail-drag" {
+        if m.label=="start" {s.rail_from=s.rail_offset}
+        s.rail_delta=s.rail_from+m.delta-s.rail_offset
+        return move c
+    }
+    match m.key {
+        "commands" => {
+            s.menu="commands"
+            s.menu_query=""
+            c.focus(ui.key("window").child("commands").child("panel").child("query"))
+        }
+        "connection-name" => s.work.connection.name=m.label.clone()
+        "voice-value" => s.settings.voice.value=m.label.clone()
+        "settings-query" => s.settings.query=m.label.clone()
+        "settings-name" => s.settings.name=m.label.clone()
+        "apps-query" => s.work.query=m.label.clone()
+        "menu-query" => s.menu_query=m.label.clone()
+        "new" => {
+            s.pending.push(Event { action:"new",value:"",status:0 })
+            c.focus(ui.key("window").child("shade").child("dialog").child("content").child("name"))
+        }
+        "search" => {
+            s.pending.push(Event {action:"search",value:"",status:0})
+            if !s.search {c.focus(ui.key("window").child("root").child("sidebar").child("top").child("filter"))}
+        }
+        "compose" => c.focus(ui.key("window").child("root").child("chat").child("bottom").child("composer").child("message"))
+        "draft" => {
+            s.draft=m.label.clone()
+            if s.members.len()>0 && s.mention.is_empty() {s.mentioning=s.draft.ends_with("@")}
+        }
+        "server-input" => s.server_input=m.label.clone()
+        "signup-name" => s.access.name=m.label.clone()
+        "email" => s.email = m.label.clone()
+        "email-link" => {
+            if !s.signing && (s.recovery.step=="verify" || s.recovery.step=="reset") {
+                s.recovery.link=if m.label.len()>12288 {""} else {edit_password(s.recovery.link,m.label)}
+            }
+        }
+        "confirm" => {if !s.signing && s.recovery.step=="password" {s.recovery.confirm=edit_password(s.recovery.confirm,m.label)}}
+        "password" => s.password = edit_password(s.password, m.label)
+        "name" => s.name = m.label.clone()
+        "query" => s.query = m.label.clone()
+        "quit" => c.quit()
+        _ => s.pending.push(Event { action: m.key.clone(), value: "", status: 0 })
+    }
+    move c
+}
+

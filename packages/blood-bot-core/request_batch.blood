@@ -1,0 +1,37 @@
+namespace bloodbot_core
+
+pub fn auth_get(path: str) -> bool {
+    path == "/api/auth/capabilities" || path == "/api/auth/phone-pairing/list" || path.starts_with("/api/auth/verify-email?token=")
+}
+
+pub fn streaming_path(path: str) -> bool {
+    path.ends_with("/subscribe") || path == "/rpc/pages/followCollections"
+}
+
+pub fn streaming_key(key: str) -> bool {
+    key.ends_with("/live") || key.ends_with("/notices") || (key.contains("/page-list:") && key.ends_with(":watch"))
+}
+
+// Active-flight cancellation cannot see two requests queued during the same frame.
+pub fn take_batch(mut s: State) -> Vec<Request> {
+    let batch = std.mem.take(mut s.out)
+    batch.retain { r => (!r.key.contains("/speak:") && !r.key.contains("/region:") && !r.key.contains("/page-list:")) || !stale_request(s, r.key) }
+    if batch.len() > 1 {
+        let seen: Set<str> = Set.new()
+        batch.retain { r =>
+            if r.path == "/rpc/me" || r.path == "/rpc/threads/messages" || r.path == "/rpc/threads/get" || r.path == "/rpc/spaces/list" {
+                seen.insert(r.key.clone())
+            } else { true }
+        }
+    }
+    move batch
+}
+
+// Account requests survive chat switches, but never cross a sign-out.
+pub fn stale_request(s: State, key: str) -> bool {
+    if key.contains("/page-list:") { return !page_lists_active(s) || !key.starts_with("${s.generation}/page-list:${s.inspector.detail.review.preview.session}:") }
+    if key.contains("/region:") { return !region_current(s) || key != "${s.generation}/${s.point.pending}" }
+    if key.contains("/speak:") { return s.reading.id.is_empty() || key != s.reading.request }
+    if account_action(key) { return !s.signed || !key.starts_with("${s.account}/") }
+    key != "bye" && !key.starts_with("${s.generation}/")
+}

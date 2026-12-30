@@ -1,0 +1,71 @@
+namespace bloodapi_core
+
+pub fn dispatch_rpc(path: str, ctx: AuthCtx, input: std.json.Value) -> ApiRes needs { sql.Db, ConfigSvc, EventBus, LlmSvc, std.sys.Clock, std.sys.Random } {
+    if path == "health" {
+        return rpc_ok("{\"ok\":true,\"engine\":\"blood-api\"}")
+    }
+    if handle_account_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_spaces_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_bots_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_threads_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_workspace_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_pages_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_routines_skills_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_security_vault_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_integrations_rpc(path, ctx, input) is .Some(r) { return r }
+    if handle_computers_meetings_rpc(path, ctx, input) is .Some(r) { return r }
+    rpc_err(404u16, "NOT_FOUND", "Unknown RPC route: $path")
+}
+
+// Single transport-neutral entry point used by BOTH native http.Server (apps/blood-api)
+// and in-process WebAssembly dispatch (apps/blood-web).
+pub fn dispatch_path(path: str, req: ApiReq) -> ApiRes needs { sql.Db, ConfigSvc, EventBus, LlmSvc, std.sys.Clock, std.sys.Random } {
+    if path == "/health" {
+        let cfg = ConfigSvc.get()
+        return json_response(200u16, "{\"ok\":true,\"engine\":\"blood-api\",\"mode\":${j_quote(cfg.mode)},\"db\":${j_quote(cfg.db_kind)}}")
+    }
+    if path.starts_with("/rpc/") {
+        let rpc_path = std.text.strip_prefix(path, "/rpc/") ?? ""
+        if rpc_path == "health" {
+            return rpc_ok("{\"ok\":true,\"engine\":\"blood-api\"}")
+        }
+        let .Some(ctx) = resolve_auth(req) else {
+            return rpc_err(401u16, "UNAUTHORIZED", "Sign in required.")
+        }
+        let input = parse_rpc_input(req)
+        return dispatch_rpc(rpc_path, ctx, input)
+    }
+    if path.starts_with("/api/auth/") {
+        let auth_path = std.text.strip_prefix(path, "/api/auth/") ?? ""
+        if req.body.is_empty() && (auth_path == "capabilities" || auth_path == "verify-email" || auth_path == "phone-pairing/list") {
+            return handle_auth_get(auth_path, req)
+        }
+        return handle_auth_post(auth_path, req)
+    }
+    if path == "/api/artifacts" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        return handle_artifact_upload(req, ctx)
+    }
+    if path == "/api/voice/speak" {
+        let .Some(ctx) = resolve_auth(req) else {
+            return json_response(401u16, "{\"message\":\"Unauthorized\"}")
+        }
+        return handle_voice_speak(req, ctx)
+    }
+    json_response(404u16, "{\"message\":\"Not found\"}")
+}
+
+// Helper for in-browser Wasm: update the latest bot message text in a thread after an async BYOK/OAuth LLM call.
+pub fn replace_latest_bot_message(bot_id: str, new_text: str) -> bool needs { sql.Db, std.sys.Clock } {
+    let blocks = "[{\"kind\":\"text\",\"text\":${j_quote(new_text)}}]"
+    let now = now_iso()
+    let tid = sql"SELECT id FROM threads WHERE bot_id = $bot_id ORDER BY updated_at DESC LIMIT 1".scalar_opt<str>() ?? .None
+    let .Some(thread_id) = tid else { return false }
+    let mid = sql"SELECT id FROM messages WHERE thread_id = $thread_id AND role = 'bot' ORDER BY seq DESC LIMIT 1".scalar_opt<str>() ?? .None
+    let .Some(msg_id) = mid else { return false }
+    let _ = try sql"UPDATE messages SET blocks_json = $blocks WHERE id = $msg_id".exec()
+    let _ = try sql"UPDATE threads SET updated_at = $now WHERE id = $thread_id".exec()
+    true
+}

@@ -1,10 +1,14 @@
 Package {
     name: "bloodweb"
-    toolchain: "0.0.28"
     deps: [
+        Dep { name: "bloodbot_core", source: .Path { path: "../../packages/blood-bot-core" }, caps: [.Clock, .Env, .Fs, .Process, .Random] }
+        Dep { name: "bloodapi_core", source: .Path { path: "../../packages/blood-api-core" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "image", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.web", source: .Blood }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
     ]
     ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "set_llm_active", "set_llm_reply"] }
 }

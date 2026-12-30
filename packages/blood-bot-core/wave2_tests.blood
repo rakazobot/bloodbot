@@ -1,0 +1,151 @@
+namespace bloodbot_core
+
+test "computer controls keep awake, dismiss disk warning, and confirm restart and erase" {
+    let s = State {
+        signed: true, bot: "bot-1", space: "space-1"
+        work: Workspace {
+            panel: "computer", state: "running"
+            controls: ComputerControls { computer_id: "comp-9", can_awake: true, disk_full: 92 }
+        }
+    }
+    assert workspace_action(mut s, "comp-dismiss-disk", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/computer/dismissDiskWarning"
+    let disk_key = s.work.controls.pending.clone()
+    s.out.clear()
+    assert workspace_action(mut s, disk_key, .Null)
+    assert s.work.controls.disk_full == 0
+
+    assert workspace_action(mut s, "comp-awake", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/computer/keepAwake"
+    assert s.out[0].body.contains(r#""computerId":"comp-9","hours":4"#)
+    s.work.controls.pending = ""
+    s.out.clear()
+
+    assert workspace_action(mut s, "comp-restart", .Null)
+    assert s.out.is_empty()
+    assert workspace_action(mut s, "comp-restart", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/computer/restart"
+    assert s.out[0].body.contains(r#""expectedComputerId":"comp-9""#)
+
+    s.work.controls.pending = ""
+    s.out.clear()
+    assert workspace_action(mut s, "comp-erase", .Null)
+    assert s.out.is_empty()
+    assert workspace_action(mut s, "comp-erase", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/computer/erase"
+}
+
+test "vault panel creates command variables, reveals secrets, and confirms removal" {
+    let s = State {
+        signed: true, space: "space-1"
+        settings: Settings {
+            section: "Vault"
+            details: std.json.Value.parse(r#"[{"name":"deploy_key","title":"Deploy key","origin":""}]"#)?
+            vault: VaultPanel { scope: "account" }
+        }
+    }
+    assert settings_action(mut s, "vault-new", .Null)
+    vault_input(mut s, "vault-field-name", "api_token")
+    vault_input(mut s, "vault-field-title", "Demo API")
+    vault_input(mut s, "vault-field-value", "secret-val")
+    assert settings_action(mut s, "vault-save", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/vault/put"
+    assert s.out[0].body.contains(r#""name":"api_token""#)
+    assert s.out[0].body.contains(r#""type":"command""#)
+
+    s.settings.vault.pending = ""
+    s.settings.vault.adding = false
+    s.out.clear()
+    assert settings_action(mut s, "vault-reveal:0", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/vault/reveal"
+    assert s.out[0].body.contains(r#""name":"deploy_key""#)
+
+    s.settings.vault.pending = ""
+    s.out.clear()
+    assert settings_action(mut s, "vault-remove:0", .Null)
+    assert s.out.is_empty()
+    assert settings_action(mut s, "vault-remove:0", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/vault/remove"
+    assert s.out[0].body.contains(r#""name":"deploy_key""#)
+}
+
+test "security panel trusts and removes sites and confirms API key revoke and MCP client disconnect" {
+    let s = State {
+        signed: true, space: "space-1"
+        settings: Settings {
+            section: "Security"
+            extras: AccountExtras {
+                api_keys: std.json.Value.parse(r#"[{"id":"key-1","name":"CI Script"}]"#)?
+                mcp_clients: std.json.Value.parse(r#"[{"id":"cli-1","label":"Claude Desktop"}]"#)?
+                trusted_sites: std.json.Value.parse(r#"["docs.example.test"]"#)?
+            }
+        }
+    }
+    extras_input(mut s, "trusted-site-input", "https://status.example.test")
+    assert settings_action(mut s, "sec-trust-site", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/trustedLinkSites/trust"
+
+    s.settings.extras.security_pending = ""
+    s.out.clear()
+    assert settings_action(mut s, "sec-untrust:0", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/trustedLinkSites/remove"
+
+    s.settings.extras.security_pending = ""
+    s.out.clear()
+    assert settings_action(mut s, "sec-revoke-key:0", .Null)
+    assert s.out.is_empty()
+    assert settings_action(mut s, "sec-revoke-key:0", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/apiKeys/revoke"
+
+    s.settings.extras.security_pending = ""
+    s.out.clear()
+    assert settings_action(mut s, "sec-disconnect-client:0", .Null)
+    assert s.out.is_empty()
+    assert settings_action(mut s, "sec-disconnect-client:0", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/mcpClients/disconnect"
+}
+
+test "feedback form validates description and submits feedback/submit" {
+    let s = State {
+        signed: true, space: "space-1"
+        settings: Settings { section: "General" }
+    }
+    assert settings_action(mut s, "feedback-toggle", .Null)
+    assert settings_action(mut s, "feedback-kind-bug", .Null)
+    extras_input(mut s, "feedback-text", "Keyboard shortcut works great")
+    assert settings_action(mut s, "feedback-submit", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/feedback/submit"
+    assert s.out[0].body.contains(r#""kind":"bug""#)
+}
+
+test "voice settings supports voice/lookupVoice for custom voice IDs" {
+    let s = State {
+        signed: true, space: "space-1"
+        settings: Settings {
+            section: "Voice"
+            voice: VoiceSettings {
+                scope: "account", provider: "elevenlabs", picker: "voice-voices", value: "voice_abc123"
+                catalog: std.json.Value.parse(r#"[{"id":"elevenlabs","name":"ElevenLabs","freeformVoice":true}]"#)?
+                credentials: std.json.Value.parse(r#"[{"provider":"elevenlabs","voiceId":"old"}]"#)?
+                status: std.json.Value.parse(r#"{"ready":true,"provider":"elevenlabs"}"#)?
+                options: std.json.Value.parse("[]")?
+            }
+        }
+    }
+    assert settings_action(mut s, "voice-lookup", .Null)
+    assert s.out.len() == 1
+    assert s.out[0].path == "/rpc/voice/lookupVoice"
+    assert s.out[0].body.contains(r#""voiceId":"voice_abc123""#)
+}

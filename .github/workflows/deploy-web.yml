@@ -24,10 +24,11 @@ jobs:
           curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
           echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  /tmp/blood.tar.gz" | shasum -a 256 -c -
           mkdir -p "$HOME/.blood/toolchains/v0.0.28" "$HOME/.blood/bin"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.28" --strip-components=1
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.28"
           ln -sf "$HOME/.blood/toolchains/v0.0.28/blood" "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+          "$HOME/.blood/bin/blood" pkg fetch
       - name: Build apps/blood-web (Wasm)
         env:
           BLOODBOT_RELAY_URL: ${{ vars.BLOODBOT_RELAY_URL }}

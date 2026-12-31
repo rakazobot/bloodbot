@@ -18,10 +18,16 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM, LLD & Blood
+      - name: Install LLVM, LLD & Blood 0.0.28
         run: |
           brew install llvm lld
-          curl -fsSL https://bloodlang.org/install.sh | sh
+          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/toolchains/v0.0.28" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.28" --strip-components=1
+          ln -sf "$HOME/.blood/toolchains/v0.0.28/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
       - name: Build apps/blood-web (Wasm)
         env:
           BLOODBOT_RELAY_URL: ${{ vars.BLOODBOT_RELAY_URL }}

@@ -12,16 +12,23 @@ blood check
 blood build --emit cdylib --target wasm32-unknown-unknown --opt z -o dist/surface.wasm
 
 ui_web_js=$(find "$HOME/.cache/blood/v1/pkgs" -path "*/js/host.js" -print -quit)
+if [[ -z "$ui_web_js" ]]; then
+  echo "error: ui.web js runtime not found in $HOME/.cache/blood/v1/pkgs" >&2
+  exit 1
+fi
 ui_web_dir=$(dirname "$ui_web_js")
-cp "$ui_web_dir"/*.js dist/js/
+for f in "$ui_web_dir"/*.js; do
+  base=$(basename "$f")
+  case "$base" in
+    *_test.js) continue ;;
+  esac
+  cp "$f" "dist/js/$base"
+done
 wgsl=$(find "$HOME/.cache/blood/v1/pkgs" -path "*/linux/shaders.wgsl.inc" -print -quit)
 if [[ -n "$wgsl" ]]; then cp "$wgsl" dist/js/ui.wgsl; fi
 chmod u+w dist/js/*
 if [[ -f "../blood-bot/assets/icon.png" ]]; then
   cp "../blood-bot/assets/icon.png" dist/icon.png
-fi
-if [[ -f "../blood-bot/assets/icon-macos.png" ]]; then
-  cp "../blood-bot/assets/icon-macos.png" dist/icon-macos.png
 fi
 relay_url="${BLOODBOT_RELAY_URL:-}"
 sed "s|__BLOODBOT_RELAY_URL__|${relay_url}|g" index.html > dist/index.html

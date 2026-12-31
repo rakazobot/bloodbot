@@ -137,11 +137,13 @@ priv fn sp_nullable_str(s: str) -> str {
     if s.is_empty() { "null" } else { j_quote(s) }
 }
 
-priv fn sp_resolve_space_id(ctx: AuthCtx, input: std.json.Value) -> str {
+priv fn sp_resolve_space_id(ctx: AuthCtx, input: std.json.Value) -> str needs { sql.Db } {
     let sid = j_str(input, "spaceId")
-    if !sid.is_empty() { return sid }
-    let id = j_str(input, "id")
-    if !id.is_empty() { return id }
+    if sid.is_empty() { sid = j_str(input, "id") }
+    if !sid.is_empty() {
+        if sid == ctx.space_id || is_space_member(ctx.user_id, sid) { return sid }
+        return ""
+    }
     ctx.space_id.clone()
 }
 

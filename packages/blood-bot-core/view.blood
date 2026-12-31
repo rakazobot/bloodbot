@@ -55,6 +55,11 @@ pub fn symbol_glyph(symbol: str) -> str {
         "stop.fill" => "■"
         "viewfinder" => "⌖"
         "at" => "@"
+        "checkmark" => "✓"
+        "speaker.wave.2" => "♪"
+        "doc.badge.plus" => "❐"
+        "pin.slash" => "✕"
+        "face.smiling" => "☺"
         "hammer" => "⚒"
         "sparkles" => "✦"
         _ => "•"
@@ -264,7 +269,7 @@ pub fn rail(mut v: ui.View<Msg>, s: State, t: Theme) {
     let first=std.num.min(1u64,name.len())
     while first<name.len() && name.floor_char_boundary(first)==0 {first+=1}
     if first>0 {text(mut v,"initial",name[0..first],14.0,2,t.ink)}
-    else {v.system_symbol("person","person",16.0,14.0,0,.Color {color:t.ink})}
+    else {sym(mut v,t,"person","person",16.0,14.0,0,t.ink)}
     v.end(move account)
     let apps=v.open_row("apps",ui.Box {h:.Fixed(36.0),align:.Center,gap:9.0,pad:ui.Insets.xy(12.0,0.0),style:glass(mut v,s.dark,12.0)})
     let connect=!s.bot.is_empty()

@@ -6,9 +6,12 @@ on:
       - "packages/blood-bot-core/**"
       - "packages/blood-api-core/**"
       - "apps/blood-web/**"
-      - "apps/blood-bot/assets/icon*.png"
+      - "apps/blood-bot/assets/icon.png"
       - ".github/workflows/deploy-web.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   deploy:

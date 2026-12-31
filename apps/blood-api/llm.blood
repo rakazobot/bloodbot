@@ -31,6 +31,35 @@ priv fn resolve_default_model(base_url: str) -> str {
     "openai/gpt-4o-mini"
 }
 
+priv fn is_safe_remote_url(url: str) -> bool {
+    let u = url.trim().lower()
+    if !u.starts_with("https://") { return false }
+    let rest = u[8..u.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let host_port = if (try authority.find("@")) is .Ok(i) { authority[i + 1..authority.len()].clone() } else { authority.clone() }
+    let host = if host_port.starts_with("[") {
+        host_port.clone()
+    } else {
+        let colon = host_port.find(":") ?? host_port.len()
+        host_port[0..colon].clone()
+    }
+    if host.is_empty() || host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+        return false
+    }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("169.254.") || host.starts_with("192.168.") || host.starts_with("0.") || host.starts_with("[::") || host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[fe80") {
+        return false
+    }
+    if host.starts_with("172.") {
+        let parts = host.split(".")
+        if parts.len() >= 2 {
+            let second = std.num.parse_u64(parts[1]) ?? 0u64
+            if second >= 16u64 && second <= 31u64 { return false }
+        }
+    }
+    true
+}
+
 priv fn try_remote_completion(
     base_url: str,
     api_key: str,
@@ -40,7 +69,7 @@ priv fn try_remote_completion(
     user_text: str,
 ) -> Option<str> needs { http.Client } {
     let clean_base = trim_trailing_slash(base_url)
-    if clean_base.is_empty() || api_key.is_empty() {
+    if clean_base.is_empty() || api_key.is_empty() || !is_safe_remote_url(clean_base) {
         return .None
     }
     let endpoint = "$clean_base/chat/completions"

@@ -522,5 +522,30 @@ CREATE TABLE IF NOT EXISTS kv_state (
     v TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_verif_email_kind ON verification_tokens(email, kind);
+CREATE INDEX IF NOT EXISTS idx_space_members_user ON space_members(user_id);
+CREATE INDEX IF NOT EXISTS idx_space_members_space ON space_members(space_id);
+CREATE INDEX IF NOT EXISTS idx_bots_space ON bots(space_id, archived, pinned, position);
+CREATE INDEX IF NOT EXISTS idx_groups_space ON groups(space_id, archived);
+CREATE INDEX IF NOT EXISTS idx_bot_sections_space ON bot_sections(space_id, position);
+CREATE INDEX IF NOT EXISTS idx_threads_space_bot ON threads(space_id, bot_id, group_id, parent_thread_id);
+CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_space_created ON messages(space_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_nonce ON messages(thread_id, client_nonce);
+CREATE INDEX IF NOT EXISTS idx_runs_thread_status ON runs(thread_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_collection_records_col ON collection_records(collection_id, space_id, archived);
+CREATE INDEX IF NOT EXISTS idx_calendar_space_start ON calendar_entries(space_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_mail_threads_space ON mail_threads(space_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_pages_space ON pages(space_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_page_comments_page ON page_comments(page_id);
+CREATE INDEX IF NOT EXISTS idx_page_grants_page ON page_grants(page_id);
+CREATE INDEX IF NOT EXISTS idx_routines_space ON routines(space_id, bot_id);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_routine ON routine_runs(routine_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_vault_user ON vault_items(user_id, name);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_model_creds_user ON model_credentials(user_id);
 """)?
 }

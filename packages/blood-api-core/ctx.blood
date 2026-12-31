@@ -92,6 +92,12 @@ priv struct SpaceIdRow {
     pub id: str,
 }
 
+pub fn is_space_member(user_id: str, space_id: str) -> bool needs { sql.Db } {
+    if user_id.is_empty() || space_id.is_empty() { return false }
+    let ok = sql"SELECT space_id AS id FROM space_members WHERE space_id = $space_id AND user_id = $user_id AND enrollment = 'active' LIMIT 1".query_opt<SpaceIdRow>() ?? .None
+    ok is .Some(_)
+}
+
 pub fn resolve_auth(req: ApiReq) -> Option<AuthCtx> needs { sql.Db } {
     let token = req.bearer.clone()
     if token.is_empty() { return .None }
@@ -99,10 +105,12 @@ pub fn resolve_auth(req: ApiReq) -> Option<AuthCtx> needs { sql.Db } {
     let .Some(u) = row else { return .None }
     let space_id = req.space_id.clone()
     if space_id.is_empty() {
-        let sp = sql"SELECT s.id AS id FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ${u.user_id} ORDER BY s.created_at ASC LIMIT 1".query_opt<SpaceIdRow>() ?? .None
+        let sp = sql"SELECT s.id AS id FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ${u.user_id} AND m.enrollment = 'active' ORDER BY s.created_at ASC LIMIT 1".query_opt<SpaceIdRow>() ?? .None
         if sp is .Some(s) {
             space_id = s.id
         }
+    } else if !is_space_member(u.user_id, space_id) {
+        return .None
     }
     .Some(AuthCtx {
         user_id: u.user_id,

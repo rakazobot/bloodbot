@@ -293,10 +293,14 @@ pub fn chat(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
     if !s.side.id.is_empty() {icon(mut v,t,"side-back","Back to main chat","arrow.left",false)}
     else if !side_anchor(s,"").is_empty() {icon(mut v,t,"side-start","Start side chat","bubble.left.and.bubble.right",false)}
-    if call_target(s) && !s.dictation.active && s.reading.id.is_empty() {icon(mut v,t,"call-start","Start call","phone",false)}
+    if !t.web && call_target(s) && !s.dictation.active && s.reading.id.is_empty() {icon(mut v,t,"call-start","Start call","phone",false)}
     if !s.inspector.open && width>450.0 {icon(mut v,t,"show-pins","Pinned messages","pin",false)}
-    if s.members.len()==0 && !s.inspector.open {glass_icon(mut v,s,t,"computer","Open computer","desktopcomputer")}
+    if !t.web && s.members.len()==0 && !s.inspector.open {glass_icon(mut v,s,t,"computer","Open computer","desktopcomputer")}
     v.end(move actions)
+    let bottom_fade=v.open_col("bottom-fade",ui.Box {h:.Fill,justify:.End})
+    v.rect("fade-edge",ui.Box {h:.Fixed(28.0),style:v.style(ui.Style {gradient:.Some(ui.Gradient {from:t.bg.with_alpha(0.0),to:t.bg,vertical:true})})})
+    v.rect("fade-shelf",ui.Box {h:.Fixed(82.0),style:fill(mut v,t.bg,0.0)})
+    v.end(move bottom_fade)
     let bottom=v.open_col("bottom",ui.Box {h:.Fill,justify:.End,pad:ui.Insets.xy(pad,24.0),gap:8.0})
     if !s.reading.recipient.is_null() {
         let provider=field(s.reading.recipient,"name")
@@ -361,7 +365,7 @@ pub fn chat(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.field("message",placeholder,s.draft,ui.FieldSpec {style:v.style(ui.Style {font:ui.Font.sized(15.0,0),bg:.Some(ui.Color.srgb(0,0,0,0.0)),color:.Some(if s.draft.is_empty() {t.muted} else {t.ink}),pad:ui.Insets.xy(8.0,6.0)})},|move x:str| {Msg {key:"draft",label:move x}})
     v.on_key(.Enter,ui.Mods {cmd:!s.settings.send_enter},click("send","Send"))
     if s.members.len()>0 && s.mention.is_empty() {icon(mut v,t,"mentions","Mention a bot","at",false)}
-    if !s.dictation.active {icon(mut v,t,"dictate","Dictate","mic",false)}
+    if !t.web && !s.dictation.active {icon(mut v,t,"dictate","Dictate","mic",false)}
     if s.call.session==0 && s.dictation.active {
         if !s.dictation.stopping {icon(mut v,t,"dictation-stop","Finish dictation","stop.fill",true)}
     } else if !s.point.pending.is_empty() {text(mut v,"attaching","Attaching…",13.0,0,t.muted)}

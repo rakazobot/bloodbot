@@ -12,4 +12,3 @@ target/
 dist/
 apps/blood-web/e2e/screenshots/
 .wrangler/
-.vercel/

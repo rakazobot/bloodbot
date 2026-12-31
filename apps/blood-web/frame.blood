@@ -32,10 +32,19 @@ struct AppState {
     surface: ui.web.Surface<bloodbot_core.Msg>
     token: str = ""
     db_image: Vec<u8> = []
+    db_ver: u32 = 1u32
     llm_connected: bool = false
     rng_box: u64 = 0u64
     width: f32 = 1280.0
     height: f32 = 800.0
+}
+
+priv fn is_readonly_path(path: str) -> bool {
+    path.ends_with("/list") || path.ends_with("/get") || path == "/rpc/me"
+        || path == "/rpc/threads/messages" || path == "/rpc/threads/pins"
+        || path == "/rpc/threads/sideChats" || path == "/rpc/search/query"
+        || path == "/rpc/onboarding/checklist" || path == "/api/auth/capabilities"
+        || path == "/rpc/calendar/range" || path == "/rpc/mail/threads"
 }
 
 priv fn dispatch_one(r: bloodbot_core.Request, mut token: str, signed: bool) -> (u64, str, bool) needs { sql.Db, bloodapi_core.ConfigSvc, bloodapi_core.EventBus, bloodapi_core.LlmSvc, std.sys.Clock, std.sys.Random } {
@@ -69,8 +78,9 @@ priv fn pump_events_only(mut s: bloodbot_core.State) -> bool needs { std.sys.Clo
     changed
 }
 
-priv fn pump_with_db(mut app: AppState) -> bool needs { sql.Db, sql.sqlite.Sqlite, bloodapi_core.ConfigSvc, bloodapi_core.EventBus, bloodapi_core.LlmSvc, std.sys.Clock, std.sys.Random } {
+priv fn pump_with_db(mut app: AppState, force_export: bool) -> bool needs { sql.Db, sql.sqlite.Sqlite, bloodapi_core.ConfigSvc, bloodapi_core.EventBus, bloodapi_core.LlmSvc, std.sys.Clock, std.sys.Random } {
     let changed = false
+    let mutated = force_export
     let round = 0u64
     while round < 8u64 && (!app.state.out.is_empty() || !app.state.pending.is_empty()) {
         round += 1u64
@@ -79,6 +89,9 @@ priv fn pump_with_db(mut app: AppState) -> bool needs { sql.Db, sql.sqlite.Sqlit
         if batch.is_empty() { break }
         let need_refresh = false
         for r in batch {
+            if !is_readonly_path(r.path) && !bloodbot_core.streaming_path(r.path) {
+                mutated = true
+            }
             let (status, body, is_send) = dispatch_one(r, mut app.token, app.state.signed)
             if status > 0u64 {
                 app.state.pending.push(bloodbot_core.Event { action: r.key.clone(), value: body, status })
@@ -90,8 +103,11 @@ priv fn pump_with_db(mut app: AppState) -> bool needs { sql.Db, sql.sqlite.Sqlit
             bloodbot_core.refresh(mut app.state)
         }
     }
-    if (try sql.sqlite.Sqlite.export_bytes()) is .Ok(bytes) {
-        app.db_image = move bytes
+    if mutated {
+        if (try sql.sqlite.Sqlite.export_bytes()) is .Ok(bytes) {
+            app.db_image = move bytes
+            app.db_ver = app.db_ver.wrapping_add(1u32)
+        }
     }
     changed
 }
@@ -128,7 +144,7 @@ pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
             bloodapi_core.seed_demo_data()?
             // Auto-sign-in into the seeded demo workspace so visitors land directly in Blood Bot.
             app.state.pending.push(bloodbot_core.Event { action: "demo", value: "", status: 0 })
-            let _ = pump_with_db(mut app)
+            let _ = pump_with_db(mut app, true)
             if app.state.signed { app.state.connected = true }
         }
     }
@@ -154,7 +170,7 @@ pub fn step_surface(
     }
     if !s.state.out.is_empty() {
         let rng = s.rng_box
-        let img = std.mem.take(mut s.db_image)
+        let img = s.db_image.clone()
         let _ = try {
             provide {
                 std.sys.Clock.Fixed,
@@ -164,7 +180,7 @@ pub fn step_surface(
                 bloodapi_core.NoopEventBus,
                 bloodapi_core.DemoLlmSvc,
             } {
-                if pump_with_db(mut s) { changed = true }
+                if pump_with_db(mut s, false) { changed = true }
             }
         }
     }
@@ -189,7 +205,7 @@ pub fn edit_surface(
     }
     if !s.state.out.is_empty() {
         let rng = s.rng_box
-        let img = std.mem.take(mut s.db_image)
+        let img = s.db_image.clone()
         let _ = try {
             provide {
                 std.sys.Clock.Fixed,
@@ -199,7 +215,7 @@ pub fn edit_surface(
                 bloodapi_core.NoopEventBus,
                 bloodapi_core.DemoLlmSvc,
             } {
-                if pump_with_db(mut s) { changed = true }
+                if pump_with_db(mut s, false) { changed = true }
             }
         }
     }
@@ -317,7 +333,7 @@ pub fn set_llm_reply(handle: u64, data: [u8]) -> bool {
     defer { std.hot.box_put<AppState>(handle, move s) }
     let reply = std.text.from_utf8_slice(data) ?? ""
     if reply.is_empty() || s.state.bot.is_empty() { return false }
-    let img = std.mem.take(mut s.db_image)
+    let img = s.db_image.clone()
     let rng = s.rng_box
     let ok = false
     let _ = try {
@@ -332,14 +348,19 @@ pub fn set_llm_reply(handle: u64, data: [u8]) -> bool {
             ok = bloodapi_core.replace_latest_bot_message(s.state.bot, reply)
             if ok {
                 bloodbot_core.refresh(mut s.state)
-                let _ = pump_with_db(mut s)
+                let _ = pump_with_db(mut s, true)
                 s.surface.win.invalidate()
-            } else if (try sql.sqlite.Sqlite.export_bytes()) is .Ok(bytes) {
-                s.db_image = move bytes
             }
         }
     }
     ok
+}
+
+@export("db_version")
+pub fn db_version(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AppState>(handle, move s) }
+    s.db_ver
 }
 
 @export("export_db_len")
@@ -362,7 +383,13 @@ pub fn export_db(handle: u64, mut out: [u8]) -> u32 {
 pub fn import_db(handle: u64, data: [u8]) -> bool {
     let .Some(s) = std.hot.try_box_take<AppState>(handle) else { return false }
     defer { std.hot.box_put<AppState>(handle, move s) }
-    if data.len() < 100u64 { return false }
+    // Validate SQLite magic header ("SQLite format 3\0") and cap at 50 MiB.
+    if data.len() < 100u64 || data.len() > 52428800u64 { return false }
+    let magic = "SQLite format 3\0"
+    let mbytes: [u8] = magic
+    for i in 0u64..16u64 {
+        if data[i] != mbytes[i] { return false }
+    }
     let img: Vec<u8> = Vec.with_capacity(data.len())
     for i in 0u64..data.len() { img.push(data[i]) }
     let rng = s.rng_box
@@ -380,7 +407,7 @@ pub fn import_db(handle: u64, data: [u8]) -> bool {
             s.state.out.clear()
             s.state.pending.clear()
             s.state.pending.push(bloodbot_core.Event { action: "demo", value: "", status: 0 })
-            let _ = pump_with_db(mut s)
+            let _ = pump_with_db(mut s, true)
             if s.state.signed { s.state.connected = true }
             s.surface.win.invalidate()
             ok = true

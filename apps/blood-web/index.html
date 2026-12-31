@@ -4,14 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <meta name="bloodbot-relay" content="__BLOODBOT_RELAY_URL__" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://openrouter.ai https://api.openai.com https://api.anthropic.com __BLOODBOT_RELAY_URL__;" />
   <title>Blood Bot</title>
   <link rel="icon" type="image/png" href="./icon.png" />
   <style>
     :root {
       --input-fg: #17171a;
       --input-ph: #70707a;
-      --rail-icon: #64646e;
-      --rail-icon-active: #ffffff;
     }
     html, body {
       margin: 0;
@@ -26,11 +25,11 @@
       position: relative;
       width: 100vw;
       height: 100dvh;
+      touch-action: none;
     }
     #surface.dark {
       --input-fg: #f2f2f5;
       --input-ph: #8e8e9a;
-      --rail-icon: #9c9ca6;
     }
     #surface > canvas,
     #surface > #access {
@@ -48,6 +47,7 @@
     }
     #surface input::placeholder {
       color: var(--input-ph);
+      -webkit-text-fill-color: var(--input-ph);
     }
     #surface input[readonly] {
       padding: 0;
@@ -55,134 +55,63 @@
       caret-color: transparent;
       border-radius: 0;
     }
-    #surface input[readonly][aria-label="code-line"] {
-      font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
     #surface input[readonly]::selection {
       background: rgba(220, 38, 38, 0.35);
     }
-    /* Render the real Red Rakazo icon inside the Blood-laid-out logo slot */
-    #access button[aria-label="Blood Bot logo"] {
-      background: url('./icon-macos.png') center / contain no-repeat !important;
-      border-radius: 22% !important;
-      pointer-events: none;
-    }
-    /* Crisp Lucide SVG icons for the vertical App Rail */
-    #access button[aria-label^="Rail:"]::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      margin: auto;
-      width: 18px;
-      height: 18px;
-      background-color: var(--rail-icon);
-      -webkit-mask-repeat: no-repeat;
-      -webkit-mask-position: center;
-      -webkit-mask-size: contain;
-      mask-repeat: no-repeat;
-      mask-position: center;
-      mask-size: contain;
-    }
-    #access button[aria-label$="(active)"]::before {
-      background-color: var(--rail-icon-active);
-    }
-    #access button[aria-label^="Rail: Chat"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z'/%3E%3Cpath d='M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z'/%3E%3Cpath d='M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label^="Rail: Lists"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3H5a2 2 0 0 0-2 2v4m6-6h10a2 2 0 0 1 2 2v4M9 3v18m0 0h10a2 2 0 0 0 2-2V9M9 21H5a2 2 0 0 1-2-2V9m0 0h18'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3H5a2 2 0 0 0-2 2v4m6-6h10a2 2 0 0 1 2 2v4M9 3v18m0 0h10a2 2 0 0 0 2-2V9M9 21H5a2 2 0 0 1-2-2V9m0 0h18'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label^="Rail: Vault"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='18' height='11' x='3' y='11' rx='2' ry='2'/%3E%3Cpath d='M7 11V7a5 5 0 0 1 10 0v4'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='18' height='11' x='3' y='11' rx='2' ry='2'/%3E%3Cpath d='M7 11V7a5 5 0 0 1 10 0v4'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label^="Rail: Routines"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpolyline points='12 6 12 12 16 14'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpolyline points='12 6 12 12 16 14'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label^="Rail: Models"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4'/%3E%3Cpath d='m21 2-9.6 9.6'/%3E%3Ccircle cx='7.5' cy='15.5' r='5.5'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4'/%3E%3Cpath d='m21 2-9.6 9.6'/%3E%3Ccircle cx='7.5' cy='15.5' r='5.5'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label="Rail: Models (connected)"]::after {
-      content: "";
-      position: absolute;
-      top: 6px;
-      right: 6px;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: #22c55e;
-    }
-    /* Connect AI modal (matches Blood Bot Dark/Light theme) */
+    /* Connect AI Modal */
     .bb-modal-shade {
       position: fixed;
       inset: 0;
-      z-index: 9999;
-      background: rgba(0, 0, 0, 0.65);
+      z-index: 1000;
+      background: rgba(0, 0, 0, 0.6);
+      backdrop-filter: blur(4px);
       display: flex;
       align-items: center;
       justify-content: center;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      padding: 16px;
     }
     .bb-modal-card {
-      width: 420px;
-      max-width: calc(100vw - 32px);
-      background: #161619;
-      color: #f5f5f7;
-      border: 1px solid #303036;
+      width: 100%;
+      max-width: 420px;
+      background: #1a1a1e;
+      color: #f2f2f5;
+      border: 1px solid #2e2e36;
       border-radius: 16px;
-      padding: 22px 24px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
+      padding: 20px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
     }
     .bb-light .bb-modal-card {
       background: #ffffff;
       color: #17171a;
-      border-color: #e4e4e9;
+      border-color: #e4e4e7;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.16);
     }
-    .bb-modal-head { display: flex; align-items: center; justify-content: space-between; }
-    .bb-modal-head h2 { margin: 0; font-size: 16.5px; font-weight: 700; }
-    .bb-x { background: none; border: 0; color: inherit; font-size: 20px; cursor: pointer; padding: 2px 6px; border-radius: 6px; opacity: 0.7; }
+    .bb-modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .bb-modal-head h2 { margin: 0; font-size: 17px; font-weight: 700; }
+    .bb-x { background: none; border: 0; color: inherit; font-size: 20px; cursor: pointer; opacity: 0.7; padding: 2px 6px; }
     .bb-x:hover { opacity: 1; }
-    .bb-sub { margin: 0; font-size: 12.5px; color: #9c9ca6; }
-    .bb-light .bb-sub { color: #6f6f78; }
-    .bb-connected { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.35); font-size: 12.5px; }
-    .bb-oauth-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .bb-oauth-panel { padding: 12px; border-radius: 10px; background: #232327; border: 1px solid #303036; font-size: 13px; }
-    .bb-light .bb-oauth-panel { background: #f5f5f7; border-color: #e4e4e9; }
-    .bb-code-box { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
-    .bb-user-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 20px; letter-spacing: 2px; text-align: center; padding: 6px; }
-    .bb-muted { font-size: 12px; color: #9c9ca6; text-align: center; }
-    .bb-divider { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: #8e8e9a; margin: 2px 0; }
-    .bb-divider::before, .bb-divider::after { content: ""; flex: 1; height: 1px; background: #303036; }
-    .bb-light .bb-divider::before, .bb-light .bb-divider::after { background: #e4e4e9; }
-    .bb-label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: #9c9ca6; }
-    .bb-light .bb-label { color: #6f6f78; }
-    .bb-input { width: 100%; box-sizing: border-box; height: 36px; border-radius: 9px; border: 1px solid #303036; background: #1e1e23; color: #f5f5f7; padding: 0 10px; font-size: 13.5px; outline: none; }
-    .bb-light .bb-input { background: #f2f2f5; color: #17171a; border-color: #dcdce2; }
+    .bb-sub { margin: 0 0 14px; font-size: 12.5px; opacity: 0.72; line-height: 1.4; }
+    .bb-connected { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; background: rgba(22, 163, 74, 0.14); border: 1px solid rgba(22, 163, 74, 0.35); margin-bottom: 14px; font-size: 12.5px; }
+    .bb-oauth-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+    .bb-oauth-panel { margin-bottom: 12px; }
+    .bb-code-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: rgba(220, 38, 38, 0.08); border: 1px solid rgba(220, 38, 38, 0.25); font-size: 12.5px; text-align: center; }
+    .bb-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; letter-spacing: 0.12em; color: #dc2626; }
+    .bb-divider { display: flex; align-items: center; gap: 10px; margin: 12px 0; font-size: 11.5px; opacity: 0.6; }
+    .bb-divider::before, .bb-divider::after { content: ""; flex: 1; height: 1px; background: currentColor; opacity: 0.25; }
+    .bb-label { display: block; font-size: 12px; font-weight: 600; margin: 10px 0 4px; opacity: 0.85; }
+    .bb-input { width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 8px; border: 1px solid #35353f; background: #26262c; color: inherit; font-size: 13.5px; outline: none; }
+    .bb-light .bb-input { background: #f4f4f6; border-color: #d8d8de; }
     .bb-input:focus { border-color: #dc2626; }
-    .bb-err { font-size: 12.5px; color: #ef4444; }
-    .bb-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-    .bb-btn { height: 34px; padding: 0 14px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer; border: 1px solid transparent; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
-    .bb-primary { background: #dc2626; color: #fff; }
+    .bb-err { margin-top: 10px; color: #ef4444; font-size: 12.5px; }
+    .bb-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .bb-btn { display: inline-flex; align-items: center; justify-content: center; padding: 8px 14px; border-radius: 8px; border: 0; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .bb-primary { background: #dc2626; color: #ffffff; }
     .bb-primary:hover { background: #b91c1c; }
-    .bb-secondary { background: #232327; color: #f5f5f7; border-color: #303036; }
-    .bb-secondary:hover { background: #2e2e34; }
-    .bb-light .bb-secondary { background: #f0f0f3; color: #17171a; border-color: #dcdce2; }
-    .bb-light .bb-secondary:hover { background: #e5e5ea; }
-    #access button[aria-label="Rail: Light Mode"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='4'/%3E%3Cpath d='M12 2v2'/%3E%3Cpath d='M12 20v2'/%3E%3Cpath d='m4.93 4.93 1.41 1.41'/%3E%3Cpath d='m17.66 17.66 1.41 1.41'/%3E%3Cpath d='M2 12h2'/%3E%3Cpath d='M20 12h2'/%3E%3Cpath d='m6.34 17.66-1.41 1.41'/%3E%3Cpath d='m19.07 4.93-1.41 1.41'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='4'/%3E%3Cpath d='M12 2v2'/%3E%3Cpath d='M12 20v2'/%3E%3Cpath d='m4.93 4.93 1.41 1.41'/%3E%3Cpath d='m17.66 17.66 1.41 1.41'/%3E%3Cpath d='M2 12h2'/%3E%3Cpath d='M20 12h2'/%3E%3Cpath d='m6.34 17.66-1.41 1.41'/%3E%3Cpath d='m19.07 4.93-1.41 1.41'/%3E%3C/svg%3E");
-    }
-    #access button[aria-label="Rail: Dark Mode"]::before {
-      -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z'/%3E%3C/svg%3E");
-      mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z'/%3E%3C/svg%3E");
-    }
+    .bb-secondary, .bb-oauth { background: #2c2c34; color: inherit; border: 1px solid #3c3c46; }
+    .bb-light .bb-secondary, .bb-light .bb-oauth { background: #f0f0f3; border-color: #dcdce2; }
+    .bb-secondary:hover, .bb-oauth:hover { background: #383842; }
+    .bb-light .bb-secondary:hover, .bb-light .bb-oauth:hover { background: #e5e5ea; }
+    .bb-danger { background: rgba(239, 68, 68, 0.16); color: #ef4444; padding: 5px 10px; font-size: 12px; }
   </style>
 </head>
 <body>
@@ -193,7 +122,7 @@
   </div>
   <button id="bb-ai-fab" type="button" title="Connect ChatGPT, Claude, or API key" style="position:fixed;top:10px;right:12px;z-index:50;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(0,0,0,0.12);background:rgba(255,255,255,0.92);color:#17171a;font:600 12px/1 -apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.08);backdrop-filter:blur(8px);"><span id="bb-ai-dot" style="width:7px;height:7px;border-radius:50%;background:#dc2626;"></span><span id="bb-ai-label">Connect AI</span></button>
   <!-- llm-bridge.js wraps WebAssembly.instantiate before host.js loads -->
-  <script type="module" src="./llm-bridge.js?v=10"></script>
+  <script type="module" src="./llm-bridge.js"></script>
   <!-- host.js automatically calls start() when #surface exists -->
   <script type="module" src="./js/host.js"></script>
 </body>

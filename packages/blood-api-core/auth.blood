@@ -83,6 +83,9 @@ pub fn handle_auth_post(path: str, req: ApiReq) -> ApiRes needs { sql.Db, Config
     let now = now_iso()
 
     if path == "sign-up/email" {
+        if !ConfigSvc.get().open_registration {
+            return json_response(403u16, "{\"code\":\"REGISTRATION_CLOSED\",\"message\":\"Registration is closed.\"}")
+        }
         let email = j_str(body, "email").trim().lower()
         let name = j_str(body, "name").trim()
         let password = j_str(body, "password")
@@ -126,7 +129,11 @@ pub fn handle_auth_post(path: str, req: ApiReq) -> ApiRes needs { sql.Db, Config
         let email = j_str(body, "email").trim().lower()
         if email.is_empty() { return json_response(400u16, "{\"status\":false}") }
         let tok = new_token()
-        let _ = try sql"INSERT INTO verification_tokens(token, user_id, email, kind, code, created_at) VALUES($tok, '', $email, 'otp', '123456', $now)".exec()
+        let raw = rand_bytes(4)
+        let num = ((raw[0].to_u64() << 24) | (raw[1].to_u64() << 16) | (raw[2].to_u64() << 8) | raw[3].to_u64()) % 900000u64 + 100000u64
+        let code = "$num"
+        let _ = try sql"DELETE FROM verification_tokens WHERE email = $email AND kind = 'otp'".exec()
+        let _ = try sql"INSERT INTO verification_tokens(token, user_id, email, kind, code, created_at) VALUES($tok, '', $email, 'otp', $code, $now)".exec()
         return json_response(200u16, "{\"status\":true}")
     }
 
@@ -136,6 +143,11 @@ pub fn handle_auth_post(path: str, req: ApiReq) -> ApiRes needs { sql.Db, Config
         if email.is_empty() || otp.is_empty() {
             return json_response(400u16, "{\"code\":\"INVALID_OTP\",\"message\":\"Invalid code.\"}")
         }
+        let matched = sql"SELECT token, user_id, email, code FROM verification_tokens WHERE email = $email AND kind = 'otp' AND code = $otp LIMIT 1".query_opt<TokenRow>() ?? .None
+        let .Some(trow) = matched else {
+            return json_response(401u16, "{\"code\":\"INVALID_OTP\",\"message\":\"Invalid or expired code.\"}")
+        }
+        let _ = try sql"DELETE FROM verification_tokens WHERE token = ${trow.token}".exec()
         let found = sql"SELECT id, email, name, password_hash, email_verified, timezone, preferences_json, onboarding_json FROM users WHERE email = $email LIMIT 1".query_opt<UserRow>() ?? .None
         let .Some(u) = found else {
             return json_response(401u16, "{\"code\":\"INVALID_OTP\",\"message\":\"Unknown account.\"}")
@@ -182,6 +194,7 @@ pub fn handle_auth_post(path: str, req: ApiReq) -> ApiRes needs { sql.Db, Config
         if found is .Some(row) {
             let pwh = make_password_hash(new_pw)
             let _ = try sql"UPDATE users SET password_hash = $pwh, updated_at = $now WHERE email = ${row.email}".exec()
+            let _ = try sql"DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email = ${row.email})".exec()
             let _ = try sql"DELETE FROM verification_tokens WHERE token = $tok".exec()
             return json_response(200u16, "{\"status\":true}")
         }

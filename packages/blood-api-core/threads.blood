@@ -131,9 +131,13 @@ pub fn resolve_or_create_thread(
     let now = now_iso()
 
     if !side_thread_id.is_empty() {
-        let existing = sql"SELECT id FROM threads WHERE id = $side_thread_id LIMIT 1".scalar_opt<str>() ?? .None
+        let existing = sql"SELECT id FROM threads WHERE id = $side_thread_id AND space_id = $space_id LIMIT 1".scalar_opt<str>() ?? .None
         if existing is .Some(id) {
             return id
+        }
+        let any_other = sql"SELECT id FROM threads WHERE id = $side_thread_id LIMIT 1".scalar_opt<str>() ?? .None
+        if any_other is .Some(_) {
+            return ""
         }
         let _ = try sql"INSERT INTO threads(id, space_id, bot_id, group_id, parent_thread_id, anchor_message_id, title, cursor, created_at, updated_at) VALUES($side_thread_id, $space_id, $bot_id, $group_id, '', '', '', 0, $now, $now)".exec()
         return side_thread_id.clone()
@@ -161,7 +165,7 @@ pub fn resolve_or_create_thread(
 priv fn resolve_thread_from_input(ctx: AuthCtx, input: std.json.Value) -> Option<ThreadRow> needs { sql.Db, std.sys.Clock, std.sys.Random } {
     let tid_in = j_str(input, "threadId").trim()
     if !tid_in.is_empty() {
-        if load_thread_by_id(tid_in) is .Some(t) {
+        if load_thread_by_id(tid_in) is .Some(t) && t.space_id == ctx.space_id {
             return .Some(t)
         }
     }

@@ -10,5 +10,5 @@ Package {
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "crypto", source: .Blood }
     ]
-    ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "set_llm_active", "set_llm_reply", "export_db_len", "export_db", "import_db"] }
+    ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "set_llm_active", "set_llm_reply", "export_db_len", "export_db", "import_db", "db_version"] }
 }

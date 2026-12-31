@@ -80,11 +80,15 @@ pub layer BloodApiExchange: http.Exchange needs { sql.Db, bloodapi_core.ConfigSv
                     http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
                 },
                 4u32 => {
-                    let .Some(_ctx) = bloodapi_core.resolve_auth(areq) else {
+                    let .Some(ctx) = bloodapi_core.resolve_auth(areq) else {
                         return http.Outcome.Reply(from_api_res(bloodapi_core.rpc_err(401u16, "UNAUTHORIZED", "Sign in required.")))
                     }
                     let input = bloodapi_core.parse_rpc_input(areq)
                     let page_id = bloodapi_core.j_str(input, "pageId")
+                    let owned = sql"SELECT id FROM pages WHERE id = $page_id AND space_id = ${ctx.space_id} LIMIT 1".scalar_opt<str>() ?? .None
+                    if !(owned is .Some(_)) {
+                        return http.Outcome.Reply(from_api_res(bloodapi_core.rpc_err(404u16, "NOT_FOUND", "Page not found.")))
+                    }
                     let topic = "page:$page_id"
                     let _ = http.SseHub.subscribe(meta.conn_id, topic)
                     let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data("{\"json\":{\"type\":\"tick\"}}"))
@@ -111,7 +115,7 @@ pub layer BloodApiExchange: http.Exchange needs { sql.Db, bloodapi_core.ConfigSv
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
+        let _ = try head.headers.set("Access-Control-Allow-Origin", "rakazo://")
         let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-rakazo-space-id, x-rakazo-signup-surface, x-rakazo-file-name")
         let _ = try head.headers.set("Access-Control-Expose-Headers", "set-auth-token")

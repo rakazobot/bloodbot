@@ -1,9 +1,11 @@
-// Blood Bot Web — BYOK (OpenRouter / OpenAI / Anthropic) + ChatGPT/Claude OAuth bridge
-// + IndexedDB persistence for the in-browser SQLite database.
+// Blood Bot Web — BYOK (OpenRouter / OpenAI / Anthropic) + ChatGPT/Claude OAuth bridge,
+// IndexedDB persistence for the in-browser SQLite database, and mobile touch scrolling.
 // Keys, OAuth tokens & SQLite data stay strictly in the visitor's own browser.
 
 // Work around iOS/WebKit WebGPU->2D drawImage compositing bug that blanks #labels text.
-const isAppleWebKit = (/AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|OPR/.test(navigator.userAgent)) || /iPad|iPhone|iPod/.test(navigator.userAgent)
+const isAppleWebKit =
+  (/AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|OPR/.test(navigator.userAgent)) ||
+  /iPad|iPhone|iPod/.test(navigator.userAgent)
 if (isAppleWebKit && 'gpu' in navigator) {
   try { Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true }) } catch {}
 }
@@ -35,15 +37,19 @@ let surfaceHandle = null
 let chatgptPollTimer = null
 let claudePkce = null
 let saveDbTimer = null
+let lastSavedVersion = 0
+let idbPromise = null
 
 function openIdb() {
-  return new Promise((resolve, reject) => {
+  if (idbPromise) return idbPromise
+  idbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') { resolve(null); return }
     const req = indexedDB.open(IDB_NAME, 1)
     req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE) }
     req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onerror = () => { idbPromise = null; reject(req.error) }
   })
+  return idbPromise
 }
 
 async function idbGetDb() {
@@ -75,6 +81,11 @@ async function idbPutDb(bytes) {
 function persistDbNow() {
   if (!wasmExports || surfaceHandle === null || !wasmExports.export_db_len || !wasmExports.export_db) return
   try {
+    if (wasmExports.db_version) {
+      const ver = wasmExports.db_version(surfaceHandle) >>> 0
+      if (ver === lastSavedVersion) return
+      lastSavedVersion = ver
+    }
     const len = wasmExports.export_db_len(surfaceHandle) >>> 0
     if (len < 100) return
     const ptr = wasmExports.blood_alloc(len, 16) >>> 0
@@ -93,7 +104,7 @@ function persistDbNow() {
 
 function schedulePersistDb() {
   if (saveDbTimer) clearTimeout(saveDbTimer)
-  saveDbTimer = setTimeout(persistDbNow, 450)
+  saveDbTimer = setTimeout(persistDbNow, 1200)
 }
 
 async function restoreDbFromIdb() {
@@ -105,6 +116,7 @@ async function restoreDbFromIdb() {
   try {
     new Uint8Array(wasmExports.memory.buffer, ptr, saved.length).set(saved)
     if (wasmExports.import_db(surfaceHandle, ptr, saved.length)) {
+      if (wasmExports.db_version) lastSavedVersion = wasmExports.db_version(surfaceHandle) >>> 0
       pokeSurface()
       setTimeout(pokeSurface, 60)
     }
@@ -176,6 +188,7 @@ WebAssembly.instantiate = async function (source, imports) {
       open_surface: (...args) => {
         const h = origOpen(...args)
         surfaceHandle = h
+        if (wasmExports.db_version) lastSavedVersion = wasmExports.db_version(h) >>> 0
         setTimeout(() => {
           syncWasmActive()
           restoreDbFromIdb()
@@ -201,6 +214,17 @@ function randomVerifier() {
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+function safeHttpsUrl(raw, allowedHosts) {
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'https:') return null
+    if (allowedHosts && !allowedHosts.includes(u.hostname)) return null
+    return u.toString()
+  } catch {
+    return null
+  }
+}
+
 async function callLLM(botName, userText) {
   const cfg = loadConfig()
   if (!cfg) return
@@ -220,15 +244,12 @@ async function callLLM(botName, userText) {
         },
         body: JSON.stringify({
           model,
-          messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: userText },
-          ],
+          messages: [{ role: 'system', content: system }, { role: 'user', content: userText }],
         }),
       })
       const data = await r.json()
       if (!r.ok) throw new Error(data?.error?.message || `OpenRouter HTTP ${r.status}`)
-      reply = data.choices?.[0]?.message?.content || '(empty response)'
+      reply = data?.choices?.[0]?.message?.content || '(empty response)'
     } else if (cfg.provider === 'openai') {
       const r = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -238,15 +259,12 @@ async function callLLM(botName, userText) {
         },
         body: JSON.stringify({
           model,
-          messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: userText },
-          ],
+          messages: [{ role: 'system', content: system }, { role: 'user', content: userText }],
         }),
       })
       const data = await r.json()
       if (!r.ok) throw new Error(data?.error?.message || `OpenAI HTTP ${r.status}`)
-      reply = data.choices?.[0]?.message?.content || '(empty response)'
+      reply = data?.choices?.[0]?.message?.content || '(empty response)'
     } else if (cfg.provider === 'anthropic') {
       const r = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
@@ -288,10 +306,9 @@ async function callLLM(botName, userText) {
   }
 }
 
-// Watch for user sends when an LLM provider is connected
 function maybeTriggerLLM() {
   if (!loadConfig()) return
-  const inp = document.querySelector('#access input[aria-label^="Message "]')
+  const inp = document.querySelector('#access-overlay input[aria-label^="Message "], #access input[aria-label^="Message "]')
   if (!inp) return
   const text = inp.value.trim()
   if (!text) return
@@ -300,27 +317,18 @@ function maybeTriggerLLM() {
 }
 
 window.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey && e.target?.matches?.('#access input[aria-label^="Message "]')) {
+  if (e.key === 'Enter' && !e.shiftKey && e.target?.matches?.('input[aria-label^="Message "]')) {
     maybeTriggerLLM()
   }
 }, true)
 
 window.addEventListener('pointerdown', e => {
-  const sendBtn = document.querySelector('#access button[aria-label="Send"]')
-  if (sendBtn) {
-    const r = sendBtn.getBoundingClientRect()
-    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
-      maybeTriggerLLM()
-    }
-  }
-  const modelsBtn = document.querySelector('#access button[aria-label^="Rail: Models"]')
-  if (modelsBtn) {
-    const r = modelsBtn.getBoundingClientRect()
-    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
-      e.preventDefault()
-      e.stopPropagation()
-      openConnectModal()
-    }
+  if (!loadConfig()) return
+  const sendBtn = document.querySelector('#access-overlay button[aria-label="Send"], #access button[aria-label="Send"]')
+  if (!sendBtn) return
+  const r = sendBtn.getBoundingClientRect()
+  if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+    maybeTriggerLLM()
   }
 }, true)
 
@@ -333,183 +341,314 @@ function closeConnectModal() {
   document.getElementById('bb-connect-modal')?.remove()
 }
 
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'className') node.className = v
+    else if (k === 'textContent') node.textContent = v
+    else if (k === 'value') node.value = v
+    else if (k === 'hidden') node.hidden = v
+    else if (k.startsWith('on')) node[k] = v
+    else node.setAttribute(k, v)
+  }
+  for (const child of children) {
+    if (typeof child === 'string') node.appendChild(document.createTextNode(child))
+    else if (child) node.appendChild(child)
+  }
+  return node
+}
+
 function openConnectModal() {
   closeConnectModal()
   const light = isLightMode()
   const cfg = loadConfig()
   const relay = getRelayBase()
-  const wrap = document.createElement('div')
-  wrap.id = 'bb-connect-modal'
-  wrap.className = light ? 'bb-modal-shade bb-light' : 'bb-modal-shade'
-  wrap.innerHTML = `
-    <div class="bb-modal-card" role="dialog" aria-modal="true" aria-label="Connect AI">
-      <div class="bb-modal-head">
-        <h2>Connect AI</h2>
-        <button class="bb-x" id="bb-close" aria-label="Close">×</button>
-      </div>
-      <p class="bb-sub">Keys and tokens stay in your browser. Nothing is stored on any server.</p>
-      ${cfg ? `
-        <div class="bb-connected">
-          <span>Connected: <strong>${cfg.provider}</strong> (${cfg.model || DEFAULT_MODELS[cfg.provider]})</span>
-          <button class="bb-btn bb-secondary" id="bb-disconnect">Disconnect</button>
-        </div>
-      ` : ''}
-      ${relay ? `
-        <div class="bb-oauth-row">
-          <button class="bb-btn bb-secondary" id="bb-chatgpt">Sign in with ChatGPT</button>
-          <button class="bb-btn bb-secondary" id="bb-claude">Sign in with Claude</button>
-        </div>
-        <div id="bb-oauth-panel" class="bb-oauth-panel" hidden></div>
-        <div class="bb-divider"><span>or use an API key</span></div>
-      ` : ''}
-      <label class="bb-label">Provider
-        <select id="bb-provider" class="bb-input">
-          <option value="openrouter" ${cfg?.provider === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
-          <option value="openai" ${cfg?.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
-          <option value="anthropic" ${cfg?.provider === 'anthropic' ? 'selected' : ''}>Anthropic</option>
-        </select>
-      </label>
-      <label class="bb-label">API Key
-        <input id="bb-key" type="password" class="bb-input" placeholder="sk-or-... / sk-... / sk-ant-..." value="${cfg && ['openrouter', 'openai', 'anthropic'].includes(cfg.provider) ? cfg.token : ''}" />
-      </label>
-      <label class="bb-label">Model
-        <input id="bb-model" type="text" class="bb-input" value="${cfg?.model || DEFAULT_MODELS[cfg?.provider || 'openrouter']}" />
-      </label>
-      <div id="bb-err" class="bb-err" hidden></div>
-      <div class="bb-foot">
-        <button class="bb-btn bb-secondary" id="bb-cancel">Cancel</button>
-        <button class="bb-btn bb-primary" id="bb-save">Save</button>
-      </div>
-    </div>
-  `
-  wrap.addEventListener('click', e => { if (e.target === wrap) closeConnectModal() })
-  document.body.appendChild(wrap)
 
-  const provEl = document.getElementById('bb-provider')
-  const modelEl = document.getElementById('bb-model')
-  const keyEl = document.getElementById('bb-key')
-  const errEl = document.getElementById('bb-err')
-  const oauthPanel = document.getElementById('bb-oauth-panel')
-  const showErr = msg => { errEl.textContent = msg; errEl.hidden = !msg }
+  const errEl = el('div', { id: 'bb-err', className: 'bb-err', hidden: true })
+  const showErr = msg => {
+    errEl.hidden = !msg
+    errEl.textContent = msg || ''
+  }
 
-  provEl.addEventListener('change', () => {
-    modelEl.value = DEFAULT_MODELS[provEl.value] || ''
+  const oauthPanel = el('div', { id: 'bb-oauth-panel', className: 'bb-oauth-panel', hidden: true })
+
+  const provSel = el('select', { id: 'bb-provider', className: 'bb-input' }, [
+    el('option', { value: 'openrouter', textContent: 'OpenRouter' }),
+    el('option', { value: 'openai', textContent: 'OpenAI' }),
+    el('option', { value: 'anthropic', textContent: 'Anthropic' }),
+  ])
+  provSel.value = cfg && ['openrouter', 'openai', 'anthropic'].includes(cfg.provider) ? cfg.provider : 'openrouter'
+
+  const keyInp = el('input', {
+    id: 'bb-key',
+    className: 'bb-input',
+    type: 'password',
+    placeholder: 'sk-or-... / sk-... / sk-ant-...',
+    value: cfg && ['openrouter', 'openai', 'anthropic'].includes(cfg.provider) ? (cfg.token || '') : '',
   })
 
-  document.getElementById('bb-close').onclick = closeConnectModal
-  document.getElementById('bb-cancel').onclick = closeConnectModal
+  const modelInp = el('input', {
+    id: 'bb-model',
+    className: 'bb-input',
+    type: 'text',
+    value: cfg?.model || DEFAULT_MODELS[provSel.value],
+  })
 
-  const disc = document.getElementById('bb-disconnect')
-  if (disc) {
-    disc.onclick = () => {
-      saveConfig(null)
-      closeConnectModal()
-    }
+  provSel.onchange = () => {
+    modelInp.value = DEFAULT_MODELS[provSel.value] || ''
   }
 
-  document.getElementById('bb-save').onclick = () => {
-    const token = keyEl.value.trim()
-    if (!token) { showErr('Enter an API key.'); return }
-    saveConfig({ provider: provEl.value, token, model: modelEl.value.trim() || DEFAULT_MODELS[provEl.value] })
-    closeConnectModal()
+  const cardChildren = [
+    el('div', { className: 'bb-modal-head' }, [
+      el('h2', { textContent: 'Connect AI' }),
+      el('button', { className: 'bb-x', 'aria-label': 'Close', textContent: '×', onclick: closeConnectModal }),
+    ]),
+    el('p', { className: 'bb-sub', textContent: 'Keys and tokens stay in your browser. Nothing is stored on any server.' }),
+  ]
+
+  if (cfg) {
+    cardChildren.push(
+      el('div', { className: 'bb-connected' }, [
+        el('span', { textContent: `Connected: ${cfg.provider} (${cfg.model || DEFAULT_MODELS[cfg.provider] || ''})` }),
+        el('button', {
+          className: 'bb-btn bb-danger',
+          textContent: 'Disconnect',
+          onclick: () => { saveConfig(null); closeConnectModal() },
+        }),
+      ])
+    )
   }
 
-  // Sign in with ChatGPT (device code flow via optional stateless relay)
-  const chatgptBtn = document.getElementById('bb-chatgpt')
-  if (chatgptBtn) chatgptBtn.onclick = async () => {
-    showErr('')
-    oauthPanel.hidden = false
-    oauthPanel.innerHTML = '<span>Starting ChatGPT sign-in…</span>'
-    try {
-      const r = await fetch(`${relay}/api/oauth/chatgpt/start`, { method: 'POST' })
-      const data = await r.json()
-      if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`)
-      oauthPanel.innerHTML = `
-        <div class="bb-code-box">
-          <span>Enter code on OpenAI:</span>
-          <strong class="bb-user-code">${data.user_code}</strong>
-          <a href="${data.verification_uri}" target="_blank" rel="noopener noreferrer" class="bb-btn bb-primary">Open OpenAI Sign-In</a>
-          <span class="bb-muted">Waiting for approval…</span>
-        </div>
-      `
-      const interval = Math.max(3000, (data.interval || 5) * 1000)
-      chatgptPollTimer = setInterval(async () => {
-        try {
-          const pr = await fetch(`${relay}/api/oauth/chatgpt/poll`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device_auth_id: data.device_auth_id, user_code: data.user_code }),
-          })
-          const pd = await pr.json()
-          if (pd.status === 'complete' && pd.access_token) {
-            clearInterval(chatgptPollTimer); chatgptPollTimer = null
-            saveConfig({ provider: 'chatgpt', token: pd.access_token, refresh: pd.refresh_token || '', model: DEFAULT_MODELS.chatgpt })
-            closeConnectModal()
-          } else if (pd.status === 'error') {
-            clearInterval(chatgptPollTimer); chatgptPollTimer = null
-            showErr(pd.error || 'ChatGPT sign-in failed.')
-          }
-        } catch {}
-      }, interval)
-    } catch (err) {
-      oauthPanel.hidden = true
-      showErr(err?.message || 'ChatGPT sign-in failed.')
-    }
-  }
+  if (relay) {
+    const chatgptBtn = el('button', { className: 'bb-btn bb-oauth', textContent: 'Sign in with ChatGPT' })
+    const claudeBtn = el('button', { className: 'bb-btn bb-oauth', textContent: 'Sign in with Claude' })
 
-  // Sign in with Claude (PKCE code-page flow via optional stateless relay)
-  const claudeBtn = document.getElementById('bb-claude')
-  if (claudeBtn) claudeBtn.onclick = async () => {
-    showErr('')
-    const verifier = randomVerifier()
-    const challenge = await sha256Base64Url(verifier)
-    claudePkce = { verifier, state: verifier }
-    const params = new URLSearchParams({
-      code: 'true',
-      client_id: CLAUDE_CLIENT_ID,
-      response_type: 'code',
-      redirect_uri: CLAUDE_REDIRECT_URI,
-      scope: CLAUDE_SCOPES,
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: verifier,
-    })
-    const url = `https://claude.ai/oauth/authorize?${params}`
-    window.open(url, '_blank', 'noopener,noreferrer')
-    oauthPanel.hidden = false
-    oauthPanel.innerHTML = `
-      <div class="bb-code-box">
-        <span>Paste the code shown by Claude:</span>
-        <input id="bb-claude-code" class="bb-input" placeholder="code#state" />
-        <button class="bb-btn bb-primary" id="bb-claude-submit">Finish Claude Sign-In</button>
-      </div>
-    `
-    document.getElementById('bb-claude-submit').onclick = async () => {
-      const raw = document.getElementById('bb-claude-code').value.trim()
-      if (!raw) { showErr('Paste the authorization code from Claude.'); return }
-      const [code, st] = raw.split('#')
+    chatgptBtn.onclick = async () => {
+      showErr('')
+      oauthPanel.hidden = false
+      oauthPanel.replaceChildren(el('p', { className: 'bb-sub', textContent: 'Starting ChatGPT device sign-in…' }))
       try {
-        const r = await fetch(`${relay}/api/oauth/claude/exchange`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: code.trim(), state: (st || claudePkce.state).trim(), verifier: claudePkce.verifier }),
-        })
+        const r = await fetch(`${relay}/api/oauth/chatgpt/start`, { method: 'POST' })
         const data = await r.json()
-        if (!r.ok || !data.access_token) throw new Error(data?.error || `HTTP ${r.status}`)
-        saveConfig({ provider: 'claude', token: data.access_token, refresh: data.refresh_token || '', model: DEFAULT_MODELS.claude })
-        closeConnectModal()
+        if (!r.ok || !data.user_code) throw new Error(data?.error || `HTTP ${r.status}`)
+        const safeUri = safeHttpsUrl(data.verification_uri || 'https://auth.openai.com/codex/device', ['auth.openai.com', 'chatgpt.com']) || 'https://auth.openai.com/codex/device'
+        oauthPanel.replaceChildren(
+          el('div', { className: 'bb-code-box' }, [
+            el('span', { textContent: 'Enter this code on OpenAI:' }),
+            el('strong', { className: 'bb-code', textContent: String(data.user_code) }),
+            el('a', { className: 'bb-btn bb-primary', href: safeUri, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open OpenAI Sign-In ↗' }),
+            el('span', { className: 'bb-sub', textContent: 'Waiting for authorization…' }),
+          ])
+        )
+        const interval = Math.max(3, Number(data.interval) || 5) * 1000
+        if (chatgptPollTimer) clearInterval(chatgptPollTimer)
+        chatgptPollTimer = setInterval(async () => {
+          try {
+            const pr = await fetch(`${relay}/api/oauth/chatgpt/poll`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ device_auth_id: data.device_auth_id, user_code: data.user_code }),
+            })
+            const pd = await pr.json()
+            if (pd.status === 'complete' && pd.access_token) {
+              clearInterval(chatgptPollTimer); chatgptPollTimer = null
+              saveConfig({ provider: 'chatgpt', token: pd.access_token, refresh: pd.refresh_token || '', model: DEFAULT_MODELS.chatgpt })
+              closeConnectModal()
+            } else if (pd.status === 'error') {
+              clearInterval(chatgptPollTimer); chatgptPollTimer = null
+              showErr(pd.error || 'ChatGPT sign-in failed.')
+            }
+          } catch {}
+        }, interval)
       } catch (err) {
-        showErr(err?.message || 'Claude token exchange failed.')
+        oauthPanel.hidden = true
+        showErr(err?.message || 'ChatGPT sign-in failed.')
       }
     }
+
+    claudeBtn.onclick = async () => {
+      showErr('')
+      const verifier = randomVerifier()
+      const state = randomVerifier()
+      const challenge = await sha256Base64Url(verifier)
+      claudePkce = { verifier, state }
+      const params = new URLSearchParams({
+        code: 'true',
+        client_id: CLAUDE_CLIENT_ID,
+        response_type: 'code',
+        redirect_uri: CLAUDE_REDIRECT_URI,
+        scope: CLAUDE_SCOPES,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+      })
+      window.open(`https://claude.ai/oauth/authorize?${params}`, '_blank', 'noopener,noreferrer')
+      const codeInp = el('input', { className: 'bb-input', placeholder: 'code#state' })
+      const submitBtn = el('button', { className: 'bb-btn bb-primary', textContent: 'Finish Claude Sign-In' })
+      submitBtn.onclick = async () => {
+        const raw = codeInp.value.trim()
+        if (!raw) { showErr('Paste the authorization code from Claude.'); return }
+        const [code, st] = raw.split('#')
+        if (!st || st.trim() !== claudePkce.state) {
+          showErr('Invalid OAuth state. Please start Claude sign-in again.')
+          return
+        }
+        try {
+          const r = await fetch(`${relay}/api/oauth/claude/exchange`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: code.trim(), state: st.trim(), verifier: claudePkce.verifier }),
+          })
+          const data = await r.json()
+          if (!r.ok || !data.access_token) throw new Error(data?.error || `HTTP ${r.status}`)
+          saveConfig({ provider: 'claude', token: data.access_token, refresh: data.refresh_token || '', model: DEFAULT_MODELS.claude })
+          closeConnectModal()
+        } catch (err) {
+          showErr(err?.message || 'Claude token exchange failed.')
+        }
+      }
+      oauthPanel.hidden = false
+      oauthPanel.replaceChildren(
+        el('div', { className: 'bb-code-box' }, [
+          el('span', { textContent: 'Paste the code shown by Claude:' }),
+          codeInp,
+          submitBtn,
+        ])
+      )
+    }
+
+    cardChildren.push(
+      el('div', { className: 'bb-oauth-row' }, [chatgptBtn, claudeBtn]),
+      oauthPanel,
+      el('div', { className: 'bb-divider' }, [el('span', { textContent: 'or use an API key' })])
+    )
   }
+
+  cardChildren.push(
+    el('label', { className: 'bb-label', textContent: 'Provider' }),
+    provSel,
+    el('label', { className: 'bb-label', textContent: 'API Key' }),
+    keyInp,
+    el('label', { className: 'bb-label', textContent: 'Model' }),
+    modelInp,
+    errEl,
+    el('div', { className: 'bb-actions' }, [
+      el('button', { className: 'bb-btn bb-secondary', textContent: 'Cancel', onclick: closeConnectModal }),
+      el('button', {
+        className: 'bb-btn bb-primary',
+        textContent: 'Save',
+        onclick: () => {
+          const key = keyInp.value.trim()
+          if (!key) { showErr('Enter an API key or sign in with ChatGPT / Claude.'); return }
+          saveConfig({ provider: provSel.value, token: key, model: modelInp.value.trim() || DEFAULT_MODELS[provSel.value] })
+          closeConnectModal()
+        },
+      }),
+    ])
+  )
+
+  const card = el('div', { className: 'bb-modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect AI' }, cardChildren)
+  const wrap = el('div', { id: 'bb-connect-modal', className: light ? 'bb-modal-shade bb-light' : 'bb-modal-shade' }, [card])
+  wrap.addEventListener('click', e => { if (e.target === wrap) closeConnectModal() })
+  document.body.appendChild(wrap)
 }
 
+// Smooth single-finger touch scrolling + momentum inertia for mobile browsers
+// (ui.web host.js listens to WheelEvent, not TouchEvent).
+function attachMobileTouchScroll(surface) {
+  let active = false
+  let lastX = 0
+  let lastY = 0
+  let lastT = 0
+  let velY = 0
+  let moved = false
+  let glideRaf = 0
+
+  const stopGlide = () => {
+    if (glideRaf) { cancelAnimationFrame(glideRaf); glideRaf = 0 }
+  }
+
+  surface.addEventListener('touchstart', e => {
+    stopGlide()
+    if (e.touches.length !== 1 || document.getElementById('bb-connect-modal')) {
+      active = false
+      return
+    }
+    const t = e.touches[0]
+    active = true
+    moved = false
+    lastX = t.clientX
+    lastY = t.clientY
+    lastT = performance.now()
+    velY = 0
+  }, { passive: true })
+
+  surface.addEventListener('touchmove', e => {
+    if (!active || e.touches.length !== 1) return
+    const t = e.touches[0]
+    const dx = lastX - t.clientX
+    const dy = lastY - t.clientY
+    if (!moved && Math.abs(dy) < 5 && Math.abs(dx) < 5) return
+    moved = true
+    e.preventDefault()
+    const now = performance.now()
+    const dt = Math.max(1, now - lastT)
+    velY = dy / dt
+    lastX = t.clientX
+    lastY = t.clientY
+    lastT = now
+    surface.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: dx,
+      deltaY: dy,
+      deltaMode: 0,
+      clientX: t.clientX,
+      clientY: t.clientY,
+      bubbles: true,
+      cancelable: true,
+    }))
+  }, { passive: false })
+
+  surface.addEventListener('touchend', () => {
+    if (!active || !moved) { active = false; return }
+    active = false
+    let v = velY * 16
+    if (Math.abs(v) < 0.8) return
+    const step = () => {
+      v *= 0.92
+      if (Math.abs(v) < 0.4) { glideRaf = 0; return }
+      surface.dispatchEvent(new WheelEvent('wheel', {
+        deltaX: 0,
+        deltaY: v,
+        deltaMode: 0,
+        clientX: lastX,
+        clientY: lastY,
+        bubbles: true,
+        cancelable: true,
+      }))
+      glideRaf = requestAnimationFrame(step)
+    }
+    glideRaf = requestAnimationFrame(step)
+  }, { passive: true })
+}
+
+let fabRaf = 0
 function updateFabVisibility() {
   const fab = document.getElementById('bb-ai-fab')
   if (!fab) return
-  const mobileSidebarOpen = window.innerWidth < 600 && !!document.querySelector('#access button[aria-label^="Personal"]')
+  if (window.innerWidth >= 600) {
+    fab.style.display = 'inline-flex'
+    return
+  }
+  const mobileSidebarOpen = !!document.querySelector('#access button[aria-label^="Personal"]')
   fab.style.display = mobileSidebarOpen ? 'none' : 'inline-flex'
+}
+
+function scheduleFabUpdate() {
+  if (fabRaf) return
+  fabRaf = requestAnimationFrame(() => {
+    fabRaf = 0
+    updateFabVisibility()
+  })
 }
 
 window.addEventListener('DOMContentLoaded', () => {
@@ -518,12 +657,16 @@ window.addEventListener('DOMContentLoaded', () => {
   syncWasmActive()
   updateFabVisibility()
   const surface = document.getElementById('surface')
-  if (surface) {
-    new MutationObserver(updateFabVisibility).observe(surface, { childList: true, subtree: true, attributes: true })
+  if (surface) attachMobileTouchScroll(surface)
+  const access = document.getElementById('access')
+  if (access) {
+    new MutationObserver(scheduleFabUpdate).observe(access, { childList: true })
   }
-  window.addEventListener('resize', updateFabVisibility)
-  window.addEventListener('pointerup', () => { schedulePersistDb(); setTimeout(updateFabVisibility, 80) }, true)
+  window.addEventListener('resize', scheduleFabUpdate)
+  window.addEventListener('pointerup', () => { schedulePersistDb(); setTimeout(scheduleFabUpdate, 80) }, true)
   window.addEventListener('keyup', () => schedulePersistDb(), true)
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') persistDbNow() })
+  window.addEventListener('pagehide', persistDbNow)
 })
 
 window.addEventListener('keydown', e => {
